@@ -1,0 +1,67 @@
+# Fruit3DGS++ 3-class semantic debugger (Fruit3DGSpp_3Class_Semantic_Debugger_Spec.md).
+# Checks whether the lifted DINOv3 field carries 3D-consistent fruit / leaf / branch
+# semantics. No instance reasoning, no training, no masks, no geometry change.
+# Every key is documented in src/fruit3dgspp/config.py (DEFAULTS); unknown keys fail.
+#
+# Stages (environments as in run_fruit3dgspp.py):
+#   extract         modern  dense DINOv3 features (global scale only: features.scales [1])
+#   encode-classes  modern  verbatim dino.txt embeddings of the prompt families below
+#   lift            legacy  exact full-contributor lift of the features
+#   semantic-debug  legacy  semantics, view consistency, PLYs, rerendered maps, summaries
+# experiments/fruit3dgspp/run_semantic_debugger.sh runs all four.
+pipeline: mask_free
+geometry:
+  iteration: -1
+  resolution: -1
+  allow_nonmetric: true
+  metric_validated: false
+  depth_manifest: ""
+features:
+  visual_backend: dinov3
+  language_backend: dino_txt
+  # local files only (same weights and provenance as contrastive_field.yaml)
+  dinov3_repo: /home/samuelemara/loopmap/submodules/dinov3
+  visual_weights: /home/samuelemara/ForceArtGS/checkpoints/dinov3/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth
+  language_weights: /home/samuelemara/.cache/torch/hub/checkpoints/dinov3_vitl16_dinotxt_vision_head_and_text_encoder-a442d8f5.pth
+  bpe_vocab: /home/samuelemara/.cache/fruit3dgspp/dinov3/bpe_simple_vocab_16e6.txt.gz
+  # backbone patch tokens = the raw DINOv3 visual space that the official dino.txt
+  # segmentation notebook compares with text (see contrastive_field.yaml for the evidence);
+  # the lifted visual field is therefore the debugged text-aligned field.
+  language_patch_source: backbone
+  long_side: 0
+  fit: stretch
+  scales: [1]                # global scale only: the debugger reads one field
+  cache_dtype: float16
+  compression: none
+lifting:
+  contributor_mode: full     # exact full-contributor lift (no top-K)
+  aggregation: pixel_weighted
+  feature_grid_mode: patch_area
+  channel_chunk: 64
+  min_view_support: 0.05     # also the per-view observation threshold of the consistency stream
+  min_support: 0.5
+  min_views: 1
+  robust: none
+  optimize: false
+query:
+  field_variant: direct      # semantic-debug --field-id direct | optimized | distilled overrides this
+semantic_debugger:
+  prompts:                   # class embedding = normalize(mean of normalized prompt embeddings)
+    fruit: ["fruit", "lemon fruit", "a fruit growing on a tree"]
+    leaf: ["leaf", "a green leaf", "tree leaf"]
+    branch: ["branch", "tree branch", "woody branch"]
+  temperature: 0.0           # 0 = dino.txt's trained temperature, tau = 1 / exp(logit_scale); not tuned
+  consistency: true
+  consistency_source: auto   # stored observations if present, else streamed per view
+  views: 0                   # rendered feature views (0 = all) + every held-out view
+  min_known: 0.05            # supported coverage below which a pixel is "no data"
+  overlay_alpha: 0.55
+  colors:
+    fruit: [255, 170, 0]     # yellow / orange
+    leaf: [40, 170, 60]      # green
+    branch: [130, 82, 45]    # brown
+    unsupported: [110, 110, 110]
+  export_ply: true
+  export_csv: true
+  export_views: true
+  reference_dir: ""          # optional evaluation-only reference: diagnostic only, never used to tune

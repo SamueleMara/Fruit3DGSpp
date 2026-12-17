@@ -1,0 +1,431 @@
+# Fruit3DGS++ (mask-free) — implementation status
+
+Specification: `Fruit3DGSpp_MaskFree_3D_Reasoning_Codex.md`. Last update: 2026-12-16.
+Nothing here is a performance claim. Nothing has been committed.
+
+## M0 — audit
+
+| item | value |
+|---|---|
+| Git revision | `038f3bd77889d5e42701bb520c518265a7e16afb` (dirty: earlier uncommitted work, listed by `git status`) |
+| rasterizer submodule | `c0b9518` (full-contributor feature rasterizer) |
+| legacy env | `gaussian_splatting`: Python 3.7.12, torch 1.13.1 / CUDA 11.7, scipy 1.7.3, hdbscan, open3d 0.17.0, plyfile |
+| modern env (extraction) | `loopmap`: Python 3.12.16, torch 2.8.0 / CUDA 12.8 (no torchvision, no transformers) |
+| DINOv3 code | official repo at `/home/samuelemara/loopmap/submodules/dinov3`, commit `31703e4` (not pip-installed; imported from the clone) |
+| DINOv3 ViT-L/16 LVD-1689M weights | `/home/samuelemara/ForceArtGS/checkpoints/dinov3/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth` (official file name/hash suffix) |
+| dino.txt head + text encoder | **not on this machine** → language backend **BLOCKED** |
+| GPU used for tests | NVIDIA RTX 4070 Laptop, 8 GB |
+
+Integration points actually used:
+- `scene.Scene` + `GaussianModel.load_ply` (checkpoint loading, `mask_dir=None`); the camera list is sorted by `image_name`.
+- `gaussian_renderer.render_feature_field`: full-contributor feature compositing; its backward pass is the exact lifting operator (see C1).
+- `utils.read_write_model` (COLMAP model), `utils.visualize_clusters.save_cluster_obbs_json` (legacy OBB format), `arguments.ModelParams` defaults.
+- PLY parameterisation (from `scene/gaussian_model.py`): log-scale, quaternion (w,x,y,z), opacity logit, SH degree 3; physical values are read only through the model's accessors (`get_scaling`, `get_opacity`, `get_covariance`).
+- Gaussian ID = row of the checkpoint PLY; pinned by a SHA-256 over all geometry tensors in order.
+
+## Decisions
+
+- **Two environments, one on-disk format.** Extraction runs in the modern env, everything else in the legacy env. They exchange `.npy`/`.npz` and JSON with a schema version (`fruit3dgspp/1`). Code shared by both is Python 3.7 compatible.
+- **Exact full-contributor lifting with no CUDA change.** The feature rasterizer renders `out = Σ_i x_i β_i(p)`, which is linear in `x`. So the gradient of `Σ_p G(p)·out(p)` with respect to `x_i` is exactly `Σ_p β_i(p) G(p)`. With `G = w·F` this gives S_i, with `G = w` it gives Z_i, over all contributors. β already includes transmittance, which is never applied twice.
+- **Feature channels in chunks** of 64 per pass. Nothing of size [H,W,K,D] or [N,H,W] is materialised.
+- **`patch_area` association.** A render pixel takes the token whose footprint contains its centre (pixel-centre convention), which is exactly patch-area pooling.
+- **Invalid tokens.** A token whose footprint centre falls in padding is invalid. Its pixels are excluded from both S and Z; they are not treated as background.
+- **Top-K lifting is not implemented.** The exact lift is cheap enough here. Requesting `contributor_mode: topk` fails explicitly.
+- **Text only at query time.** Raw DINOv3 and text are never compared: query refuses a feature/text `space_id` mismatch.
+- **Unknown is kept as unknown.** Invalid Gaussians have zero feature rows with `valid=False`. Graph components without an anchor stay NaN after diffusion.
+- **Mask audit.** Every stage runs inside `io.mask_access_audit`, which wraps `open`, `io.open` and `os.open` and raises on any path under `masks/`, `mask_instances/`, `masked_images/` or `rgb_mask*/`. The number of mask files opened is recorded in the manifest.
+- **Hash checks.** Every legacy-env stage records the geometry and camera hashes before and after it runs, and fails if they changed.
+
+## Implemented
+
+| stage | module | state |
+|---|---|---|
+| A1–A3 contracts, adapter, hashes | `contracts.py`, `reconstruction.py`, `io.py` | done; RGB-D adapter **not** implemented (no depth data used) |
+| B1 encoders | `features/encoders.py` | DINOv3 visual: done. dino.txt: code written to the official API, **BLOCKED** (weights absent, never executed) |
+| B2 grid alignment | `features/grid.py` | done (stretch / pad, pixel centres, render-resolution mapping). Tiling/multiscale **not** implemented |
+| B3 cache | `io.py`, `features/extract.py` | done (float16 storage, float32 normalisation, per-image metadata + hashes) |
+| C1–C2 lifting | `features/lifting.py` | done: exact full lift, pixel-weighted and view-balanced, support, n_views, dispersion. Robust second-pass aggregation **not** implemented |
+| C3 compression | — | **not** implemented (`none` only) |
+| D feature optimisation | — | **not** implemented |
+| E query | `features/query.py` | done (cosine, softmax τ, margin, seeds, unknown, NO_SEEDS status); untested on real data (BLOCKED by dino.txt) |
+| F1 graph | `geometry/neighbors.py`, `geometry/surface_support.py`, `reasoning/graph.py` | done (radius-limited kNN with local spacing, optional mutual, geometry/DINO/colour/PCA-normal cues, missing cue = factor 1) |
+| F2 diffusion | `reasoning/semantic.py` | done (hard seeds eliminated, CG with residual check, unanchored components unknown, graph-off = identity) |
+| G1 instance baselines | `reasoning/instance.py` | done (connected components, spatial HDBSCAN, joint HDBSCAN with PCA'd DINO) |
+| G2–G5 | — | **not** implemented (boundary-aware fragments, merging, competitive growth, contrastive bootstrap) |
+| H export | `export.py` | done (full labelled PLY in checkpoint order, instance PLY, legacy-format OBB JSON + versioned sidecar with flags) |
+| CLI | `run_fruit3dgspp.py`, `pipeline.py`, `configs/fruit3dgspp/` | inspect / extract / encode-text / lift / query / instances / run; `optimize-features` and `evaluate` print NOT IMPLEMENTED |
+| diagnostics | `features/diagnostics.py`, `tools/inspect_gaussian_features.py` | re-render agreement + PCA images |
+
+## Tests actually executed (2026-12-16)
+
+- `tests/fruit3dgspp`: **33 run, 33 passed**. These cover:
+  - grid transforms;
+  - patch-area pooling;
+  - the CPU lifting reference;
+  - GPU: β of two occluding Gaussians equals α₁ and (1−α₁)α₂; the transpose equals the explicit Σβ·G; `lift_view` matches the CPU reference for channel chunks of 3 and 64;
+  - configuration, the cache round trip, hashes and the mask audit;
+  - query, graph, diffusion, instance and export fixtures.
+
+  Command: `PYTHONPATH=.:submodules/diff-gaussian-rasterization ~/miniconda3/envs/gaussian_splatting/bin/python -m unittest discover -s tests/fruit3dgspp`
+- Legacy suite: `python -m unittest discover -s tests`, **74 run, 74 passed**. No legacy file was changed by this work.
+- All fixtures are synthetic. They test invariants and maths, not real-scene quality.
+
+## Real data actually run (exploratory replay, NOT a clean mask-free run)
+
+Lemon scene `lemons_2026-02-19_positions` (14 registered images, 1280×720) with geometry `output/sig30k_fixmask/sig_cov_r1`, iteration 30000. That checkpoint was trained with mask-supervised semantics, so this is a legacy-checkpoint replay. Outputs are in `results/lemons/replay_sig30k/`.
+
+| stage | result |
+|---|---|
+| inspect | 344,142 Gaussians, 14 cameras; geometry hash `539fdd94…`, camera hash `1f4e30dd…`; mask files opened: 0 (`masks/` and `mask_instances/` exist in the dataset) |
+| extract (DINOv3) | 14 images, 13.1 s extraction (20.8 s stage incl. model load), peak GPU 1333 MB; 45×80×1024 tokens per image; cache 99 MB; dino.txt BLOCKED |
+| lift (DINOv3) | 296,287 / 344,142 Gaussians valid; median 6 views; 93 s; peak GPU 1161 MB; hashes unchanged; mask files opened: 0 |
+| re-render agreement (held-in) | mean per-pixel cosine 0.866 between the re-rendered lifted field and the 2D tokens, against 0.498 for the mean-token baseline; 95–99 % of pixels evaluated (`diagnostics/.../agreement.json`, PCA images) |
+
+Observation: the visible lemons are about 20–30 px across, i.e. about 2×2 DINOv3 tokens at native resolution. Small-fruit support is therefore a concrete risk. Tiled or upscaled extraction (`long_side`, tiles) is the planned mitigation; tiles are not implemented.
+
+## Blockers and open issues
+
+1. **dino.txt weights** (`dinov3_vitl16_dinotxt_vision_head_and_text_encoder-a442d8f5.pth`) and the BPE vocabulary are missing. They come from Meta's official DINOv3 distribution and have not been downloaded without your authorization. Until then, `encode-text`, `query`, `instances` and `run` are BLOCKED on real data, and spec gate 15 is BLOCKED.
+2. **dino.txt patch source:** the official code and the official notebook disagree.
+   - The model's `get_class_and_patch_tokens` returns (head class token, head patches, backbone patches), and training aligns text with the mean of the **head** patches.
+   - The official segmentation notebook compares text with the third output (**backbone** patches).
+   - Config `features.language_patch_source` is `head` by default. Decide on real data once the weights are available.
+3. **Clean mask-free geometry:** a checkpoint trained without semantic loss or mask pruning is needed. Command: `python train.py -s <dataset> -m <out> --iterations 30000` with no `--mask_dir`, which uses no masks.
+4. **Not implemented:** RGB-D, tiling, top-K, PCA compression, Stage D, G2–G5, evaluation (Section 14), visualisation of queries.
+5. **Peak RAM:** lifting ViT-L features over 344k Gaussians needs a lot of RAM: 13.8 GB with the earlier float64 accumulators; 11.7 GB RSS measured with float32 in the diagnostics-tool run, because the [N, 1024] sums are kept on the CPU. It scales with N × D.
+
+---
+
+## Follow-up 2026-12-17 — mask-free completion and query-independent contrastive feature field
+
+Specifications: `Fruit3DGSpp_MaskFree_3D_Reasoning_Codex.md` (completion round) and
+`Fruit3DGSpp_Contrastive_3D_Feature_Field_Implementation.md` (M0–M8). The sections above are the
+historical round-1 record (2026-12-16) and are kept unchanged; several "not implemented" items there are
+now implemented (see below). Nothing has been committed or pushed. No accuracy claim is made anywhere:
+no independent ground truth exists for these runs.
+
+Status words: IMPLEMENTED (code exists), EXECUTED (ran on real data), VALIDATED (named test or real
+check passed), BLOCKED (external dependency), NOT_RUN.
+
+### What changed since round 1
+
+| item | status | where |
+|---|---|---|
+| Top-K contributor lifting | removed for good: full-contributor lifting is the only mode | config validation rejects anything else |
+| Robust second-pass lift (`lifting.robust: view_cosine`) | IMPLEMENTED, EXECUTED, VALIDATED (tests) | `features/lifting.py` |
+| PCA compression + latent-space queries | IMPLEMENTED, EXECUTED, VALIDATED | `features/compression.py`, `field_access.py`, CLI `compress` |
+| Stage D feature-only optimisation (held-out views, train-view-only init, anchor) | IMPLEMENTED, EXECUTED, VALIDATED | `features/optimize.py`, CLI `optimize-features` |
+| G2–G5 (boundary fragments, ncut, seeded microclusters, growth, bootstrap) | IMPLEMENTED, VALIDATED on synthetic fixtures; not executed on real data (needs text) | `reasoning/fragments.py`, `region_growing.py`, `instances_run.py` |
+| Evaluation (section 14) | IMPLEMENTED, VALIDATED (fixtures); NOT_RUN on real data (no GT) | `evaluation.py`, CLI `evaluate` |
+| Visualisation | IMPLEMENTED, EXECUTED | `visualization.py`, CLI `visualize`, `tools/visualize_3d_reasoning.py` |
+| M1 multi-scale tiled extraction (global / local2 / local4) | IMPLEMENTED, EXECUTED, VALIDATED | `features/encoders.py`, `extract.py`, `tools/extract_dense_features.py` |
+| M2 exact sparse patch contributions A + retained per-view observations | IMPLEMENTED, EXECUTED, VALIDATED | `features/patch_contributions.py`, `observations.py`, CLI `observe` |
+| M3 surface graph + multi-view free-space evidence + PairTable | IMPLEMENTED, EXECUTED, VALIDATED | `geometry/surface_graph.py`, `reasoning/pair_mining.py`, CLI `build-graph`, `mine-pairs` |
+| M4 F2 sparse distillation, F3 view InfoNCE, F4 + 3D pair loss, immutable field export | IMPLEMENTED, EXECUTED, VALIDATED | `training/field_trainer.py`, `features/instance_projector.py`, `reasoning/contrastive.py`, CLI `train-field` |
+| F5 bootstrap | NOT implemented (`training.bootstrap_rounds` accepts only 0) | — |
+| M5 margin/sigmoid text scores, per-scale fusion over valid scales, `no_supported_target` | IMPLEMENTED, VALIDATED (fixtures); BLOCKED on real data (dino.txt) | `features/query.py` (`query.score_mode: margin_sigmoid`) |
+| M6 signed partition: edge evidence, bounded microfragments, constrained greedy RAG merge, exhaustive reference, unresolved regions, signed competitive growth, state enum | IMPLEMENTED, VALIDATED (fixtures), EXECUTED category-independently on real data | `reasoning/signed_partition.py`, CLI `partition`, `instances` with `instances.method: signed_fragment_merge` and `--field-id` |
+| Joint clustering with / without e_i (spec 9.1 control) | IMPLEMENTED | `instances.joint_features: visual | embedding` |
+| Config, ablation launcher, pair inspector | IMPLEMENTED (`bash -n` and config validation tested); launcher NOT_RUN end to end (text BLOCKED) | `configs/fruit3dgspp/contrastive_field.yaml`, `experiments/fruit3dgspp/run_ablation.sh`, `tools/inspect_pair_evidence.py` |
+| Clean RGB checkpoint wrapper (strict mask audit, provenance) | IMPLEMENTED; see "Clean RGB" below | `tools/train_clean_rgb.py` |
+
+Engineering fixes found on real data (each reproduced first, then fixed in the shared function):
+- **CUDA OOM in `observe` and F2** (views with ~0.6–0.9 M contribution entries × 1024 channels).
+  - All A-weighted sums now go through one byte-bounded helper, `patch_contributions.weighted_row_sum`.
+  - Its custom backward accumulates into one buffer; plain autograd allocated an 844 MB zero buffer per chunk.
+  - Edge cosines go through the byte-bounded `field_access.pair_cosine`.
+  - Regression tests: chunked = one-shot, value and gradient.
+- **Microfragment percolation.** On a degree-19 kNN graph, unbounded unions over the top-50 % affinity edges produced one fragment spanning walls and plant (seen in the rendered panels). Microfragments now have the structural bound `signed.fragment_max_size` (300, the same value as the pair-mining fragments). The unbounded runs are kept as `partitions/*_unbounded_fragments`.
+- **Affinity calibration.** A first version scaled cues by their medians, so typical edges had a ≈ 0.05 and nothing could merge (synthetic test). Cues now use the same label-free quantiles as pair mining: t = 0 at the LOCAL+ level, t = 1 at the discontinuity level.
+- **Observe scope.** `observations.spaces: training` (default) records only the scales `train-field` reads. Local4 observations would have cost ~45 GPU-minutes for data nothing uses.
+
+### Real runs (lemon replay, legacy mask-trained geometry `output/sig30k_fixmask/sig_cov_r1`)
+
+This is a replay of a mask-trained checkpoint, NOT an end-to-end mask-free result. Every stage below opened
+0 mask files, and the geometry hash `539fdd94…` and camera hash `1f4e30dd…` were unchanged after every stage.
+GPU: RTX 4070 Laptop 8 GB.
+
+Round-2 results (`results/lemons/replay_sig30k_v2`, same features as round 1):
+
+| measurement | value |
+|---|---|
+| re-lift reproducibility | features within 6e-7 of round 1; 97.5 s; peak GPU 1162 MB |
+| robust `view_cosine` lift | 604 / 2,376,448 observations rejected; per-Gaussian cosine to direct lift: median 0.9998, 1 % quantile 0.991, min 0.965; 210 s |
+| PCA 32 / 64 / 128 / 256 | mean cosine 0.938 / 0.968 / 0.985 / 0.994; 5 % quantile 0.877 / 0.934 / 0.967 / 0.986; explained variance 0.826 / 0.908 / 0.956 / 0.981; 44 / 88 / 176 / 352 MB vs 1.41 GB full |
+| Stage D first attempt | val loss 0.126 → 0.197 → 0.177: WORSE. Causes found: the initial lift had seen the validation views (leak) and lr 0.01 was too large |
+| Stage D corrected (train-view init, lr 1e-3, anchor 0.1) | held-out val loss 0.1882 → 0.1847 → 0.1797 → 0.1757 (epoch 3 selected); 442 s; peak GPU 2.5 GB |
+
+Contrastive-field run (`results/lemons/contrastive_field_replay`, config `configs/fruit3dgspp/contrastive_field.yaml`):
+
+| stage | time | peak GPU / RSS | result |
+|---|---|---|---|
+| extract, scales [1, 2, 4] (modern env) | 369 s | 1.67 GB / 3.1 GB | token step 16 / 8 / 4 px; 1 / 28 / 104 tiles per image; cache 99 MB / 395 MB / 1.6 GB. Mean cosine of local tokens to the global map (pooled): local2 0.638, local4 0.452 — the local scales carry different evidence, not a copy of the global map |
+| lift, 3 scales | 311 s | 1.37 GB / 11.7 GB | 296,287 / 344,142 Gaussians valid at every scale; median 6 views |
+| observe (global) | 406 s | 1.75 GB / 13.2 GB | 2,027,832 retained observations; 292,203 Gaussians with ≥ 2. Exact check on rgb_000: sparse A equals the renderer lift (same 112,726 Gaussians, max rel. Z error 2e-4, min cosine 0.99999999). Retained-only aggregate vs direct lift: p01 cosine 0.997, min 0.733 (weak views are excluded by design) |
+| build-graph | 36 s | 0.41 GB / 5.5 GB | 296,287 nodes, 2,653,380 edges, median degree 19, 562 components, 338 isolated; median spacing 0.125; reliable normals (l3/l2 ≤ 0.2) on only 15.9 % of nodes (median l3/l2 0.42); edges with a shared front-visible view 340,923, continuous view 218,070, free space in ≥ 2 views 8,409 |
+| mine-pairs | 3 s | — / 2.1 GB | **LOCAL+ 426, FRAGMENT+ 0, BOUNDARY- 294** (22 hard); 99.97 % of edges UNKNOWN; 0 sign conflicts; only 7 Gaussians have both signs |
+| train-field (F2 + F3 + F4) | 224 s | 5.9 GB / 15.8 GB | field `5f6b4c4fd32202c4`; F2 held-out val loss 0.1882 → 0.1846 → 0.1797 → 0.1758 (identical to the renderer-based Stage D: independent real check of the sparse path); anchors: view 383, instance 5 |
+| partition P0 (direct DINO, no e_i, bounded fragments) | 32 s | — / 2.8 GB | 10,599 microfragments, 3,640 merges, **600 confirmed proposals** (median 25 Gaussians, max 601) covering 11.6 % of supported nodes; 4,226 unresolved interfaces |
+| partition P1 (with e_i of `5f6b4c4fd32202c4`) | 35 s | — / 2.9 GB | 427 confirmed proposals covering 8.6 %; 5,912 unresolved interfaces |
+
+Projector diagnostics on the held-out spatial-block split (37 positive / 35 negative pairs: a weak proxy, not instance GT):
+
+| embedding | pair AUC | effective rank | mean random-pair cos |
+|---|---|---|---|
+| raw DINOv3 | 0.959 | — | — |
+| untrained projector | 0.947 | 14.2 | 0.44 |
+| after F3 (view InfoNCE) | 0.857 | 7.2 | 0.07 |
+| after F4 (+ 3D pair loss) | 0.828 | 6.7 | 0.06 |
+
+**Negative results (measured, not hidden):**
+1. *Pair evidence is too scarce.* Under the spec's pre-registered rules, this RGB-only replay yields too few verified pairs to train instance discrimination.
+   - LOCAL+ needs reliable smooth-surface evidence at both endpoints. Requiring reliable normals cuts the 37,468 otherwise-eligible edges to 2,210. Gaussian centres are not locally planar at the 12-NN scale.
+   - BOUNDARY- needs free space in ≥ 2 views plus an independent cue. 8,409 edges show the free space; only 294 have the cue.
+   - Following the spec, the rules were not relaxed to raise the counts.
+2. *Training made held-out pair ranking worse.* AUC 0.947 → 0.828, below raw DINOv3 at 0.959. The 5 instance anchors were memorised (instance loss ~1e-6). The embedding did not collapse, but its effective rank halved. Instance discrimination is **not** supported by this run.
+3. *The category-independent partition mostly abstains.* Between bounded fragments with ≥ 10 nodes:
+   - the median interface score is +0.035, inside the ±0.05 margin;
+   - cross-fragment affinity has median 0.57, against 0.76 inside fragments;
+   - repulsive evidence exists on only 3.3 % of cross edges.
+
+   The solver therefore leaves most of the scene as instance-count-unresolved instead of asserting objects.
+
+   Adding e_i lowered coverage further (11.6 % → 8.6 %). The rendered panels (`partitions/direct/visualizations/`) show confirmed proposals on wall, box and leaf pieces; no lemon appears as a proposal. Without GT this is an observation, not a metric.
+4. *Front-visibility is low per view.* 3–14 % of in-image Gaussians are front-visible in a view (|z − D| ≤ 2h). Measured: the median Gaussian lies 7–24 spacings behind the rendered surface (occluded in that view), and 92–97 % land on pixels with A ≥ 0.9. This is not a coverage bug.
+
+### Clean RGB-only geometry (gate D)
+
+Checkpoint `output/lemons_rgbonly`:
+- **Training:** produced by `tools/train_clean_rgb.py -s <lemons> -m output/lemons_rgbonly --iterations 30000 --disable_viewer`. It runs the unchanged `train.training` with `mask_dir=None` inside the strict mask audit: 0 mask files opened, 1,497 s, train PSNR 39.99 at 30k.
+- **Provenance:** `output/lemons_rgbonly/provenance_fruit3dgspp.json` (`geometry_kind: clean_rgb_geometry`). The default argument `semantic_init: sfm_mask` is inert without a mask directory: `Scene._initial_semantics` returns None, so semantics start at the constant 0.5. `train.py` has no semantic loss.
+- **Geometry:** 321,426 Gaussians, geometry hash `8aa98036…`, camera hash `1f4e30dd…` (same cameras as the replay).
+
+Same config and stages as the replay (`results/lemons/contrastive_field_clean`, DINOv3 features shared by symlink: they depend on the images only). Every stage DONE with 0 mask files:
+
+| stage | result |
+|---|---|
+| lift | 282,017 / 321,426 valid (median 6 views). Note: `lift` lifts every cached feature space and ignores `features.scales` |
+| observe | 2,031,064 retained observations; exact check on rgb_000: same 116,524 Gaussians, max rel. Z 1.2e-4; aggregate p01 cosine 0.997 |
+| build-graph | 2,531,299 edges, median degree 19, 486 components; reliable normals 15.4 %; free space in ≥ 2 views on 5,927 edges |
+| mine-pairs | LOCAL+ 318, FRAGMENT+ 0, BOUNDARY- 256 (13 hard); 5 Gaussians with both signs |
+| train-field `5139ca70794c06e5` | F2 held-out val 0.206 → 0.203 → 0.199 → 0.195; anchors view 337, instance 5; pair AUC (45+/35−): raw 0.989, untrained 0.940, after F3 0.804, after F4 0.829; effective rank 14.2 → 6.1; not collapsed |
+| partition P0 / P1 | 567 / 412 confirmed proposals, 10.2 % / 6.9 % of supported nodes; 3,899 / 5,677 unresolved interfaces |
+
+The clean geometry reproduces all three replay findings, so they are not artefacts of the mask-trained checkpoint:
+- scarce verified pairs under the spec's evidence rules;
+- projector training that lowers held-out pair ranking below raw DINOv3;
+- a partition that mostly abstains.
+
+Pair inspection (`tools/inspect_pair_evidence.py`, `graph/pair_evidence/samples.json`) shows that LOCAL+ is mostly satisfied by endpoints that are front-visible in a shared view but too close in pixels for a resolved segment (continuous = resolved = 0), i.e. the "corroborated by shared views" branch.
+
+### Tests (2026-12-17)
+
+- `tests/fruit3dgspp`: **111 run, 111 passed, 0 skipped**, run as `OMP_NUM_THREADS=1 PYTHONPATH=.:submodules/diff-gaussian-rasterization ~/miniconda3/envs/gaussian_splatting/bin/python -m unittest discover -s tests/fruit3dgspp`.
+- Without `OMP_NUM_THREADS=1`, `test_instances.ContrastiveTests` fails intermittently (2 of 3 full runs passed; 1 of 6 runs of the `test_export` + `ContrastiveTests` pair failed).
+  - Root cause, measured: Open3D's binding links the system `libgomp.so.1`, while PyTorch loads its own OpenMP runtime.
+  - After Open3D's parallel OBB code has run, torch's multithreaded CPU backward intermittently returns non-finite values (inputs and initial weights verified finite; first failure at step 1).
+  - With one OpenMP thread: 8/8 and 2/2 full runs pass.
+  - This is a pre-existing environment conflict. The environment was not modified, and the trainer raises `FloatingPointError` instead of continuing on NaN.
+- Legacy suite (`python -m unittest discover -s tests`): **74 run, 74 passed**.
+- New test files this round:
+  - `test_patch_contributions` — exact sparse A vs a dense β reference; view sums; records; chunked sums with gradient;
+  - `test_graph_pairs` — graph invariants; mutex fragments; free space vs occlusion; a curved cap does not become negative;
+  - `test_field_training` — InfoNCE vs brute force; unknown candidates have no effect; sparse distillation loss and gradient equal the renderer path; ranking improves on a synthetic fixture; collapse detection; no-negative SKIPPED status;
+  - `test_signed_partition` — boundary separates same-category patches; no-evidence patches merge; a chain never overrides a cannot-link; greedy ≤ exhaustive optimum; disconnected regions never merge; determinism; unresolved / small handling; growth mutex and abstention;
+  - `test_gpu_stages`, `test_stages`, `test_tools`, plus M5 margin / fusion tests in `test_reasoning`.
+- All fixtures are synthetic and labelled as such.
+
+### Blockers and open items
+
+1. **dino.txt weights — BLOCKED.**
+   - The official URL `https://dl.fbaipublicfiles.com/dinov3/dinov3_vitl16/dinov3_vitl16_dinotxt_vision_head_and_text_encoder-a442d8f5.pth` answers HTTP 403: it is gated by Meta's DINOv3 access form. Only unofficial Hugging Face mirrors exist; they were not used.
+   - The BPE vocabulary was downloaded from the official URL: sha256 `924691ac…804a`, gzip OK, tokenizer smoke test passed.
+   - Consequence: `encode-text`, `query`, `instances`, the text arms E1–E9 and gates A (language part) and C are BLOCKED on real data.
+2. The query cache is keyed by the query id (prompts plus a label hash). The field variant, scales and config are recorded in `query.json` but are not part of the id; the ablation launcher therefore uses one query id per arm.
+3. There is no independent 3D or 2D instance GT for this scene, so no IoU, AP, PQ or count accuracy is reported.
+4. Only one scene (lemons) was run, so this shows single-scene feasibility, not generalisation.
+
+## Follow-up 2026-12-17 (b): dino.txt unblocked, text-dependent arms run and evaluated
+
+### Assets and loading
+- **dino.txt weights:** `dinov3_vitl16_dinotxt_vision_head_and_text_encoder-a442d8f5.pth`.
+  - Downloaded by the user through the signed link from Meta's DINOv3 access form (`dinov3.llamameta.net`). It is not on Hugging Face: all 58 `facebook` "dino" repos were listed and none holds it.
+  - Size 2,253,936,683 bytes; sha256 prefix `a442d8f5`, matching the torch-hub suffix.
+  - Stored at `~/.cache/torch/hub/checkpoints/`.
+  - Configured in `configs/fruit3dgspp/contrastive_field.yaml` (`features.language_weights`).
+- **Other assets:** the backbone (`dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth`) and the BPE vocabulary were already local and were reused.
+- **Load check:** all 302 file keys load into the model, with 0 shape mismatches and 563,457,537 parameters.
+- **Smoke test:** opt-in, `tests/fruit3dgspp/test_dinotxt_real.py`, run in the `loopmap` env with `FRUIT3DGSPP_REAL_DINOTXT=1`: 4/4 OK.
+  - Text vectors for lemon, leaf, wall and electrical outlet are 1024-d, finite, unit-norm and distinct.
+  - Dense maps have the expected shape.
+  - In the legacy env the real-model tests report SKIPPED (opt-in), and missing assets raise BlockedError (tested).
+
+### Patch source (`features.language_patch_source`)
+- **What the upstream code does:**
+  - `visual_model.get_class_and_patch_tokens` returns (head CLS, head patches, backbone patches).
+  - The official notebook (`dinotxt_segmentation_inference.ipynb`, `encode_image`) compares text with the third output, the backbone patches.
+- **Choice: `backbone`,** on that upstream basis.
+- **Same space as the raw visual features.** The third output is `get_intermediate_layers(n=1, norm=True)` of the same backbone weights. That is exactly the raw visual field.
+  - Measured per-token cosine 1.00000 at scales 1 and 2 against the cached replay features.
+  - `language_space_id("backbone", s)` now returns the visual space id, so nothing is extracted or lifted twice (regression test added). The unblock spec assumed raw DINO features could not be queried with text; the upstream notebook does exactly that.
+- **Parity with the notebook's preprocessing:** median per-patch cosine 0.9984 (head) and 0.9990 (backbone). Top-class agreement 0.954 and 0.975, at the notebook's 512 short side, over 24 images.
+- **Disclosure:** before setting the option, head and backbone were also compared against the dataset's Grounded SAM 2 masks. Those masks are predictions, not verified ground truth, and were used for this diagnostic only (`tools/check_language_model.py`). Global scale, 14 images with lemon tokens:
+
+| tokens | per-image margin AUC, median / min | pooled AUC | top-class lemon recall / precision (median) |
+|---|---|---|---|
+| head | 0.9985 / 0.950 | 0.9938 | 0.97 / 0.25 |
+| backbone | 0.9998 / 0.994 | 0.9988 | 1.00 / 0.51 |
+
+### Seed threshold
+- **The spec's starting value is unreachable.** The spec margin `query.positive_margin = 0.10` gives `no_supported_target` (0 seeds) for E1, E2, E3, E5 and E8D on both geometries.
+  - Replay, global scale, over 296,287 valid Gaussians: 3D margin p50 −0.052, p99 0.011, max 0.081.
+- **Second setting, tagged `_argmax`:** every arm was also run with `query.positive_margin = 0.0`, i.e. lemon beats every competitor prompt.
+  - This is the official notebook's top-class decision rule. It was not tuned on any reference.
+  - P = sigmoid(m/0.1) ≥ 0.5 is the same rule, so `semantic.foreground_threshold = 0.5` is consistent with it.
+- Prompts: target "lemon"; competitors leaf, branch, stem, background; templates `a photo of a {}.` and `{}`.
+
+### Arms
+- Run through `experiments/fruit3dgspp/run_ablation.sh` with the new options `text`, `QTAG`, `EXTRA_SET`, `REUSE_E7` and `VIEWS`, plus a visualize step after every arm.
+- Outputs (`queries/<arm>[_argmax]`, `fields/contrastive/<id>`, `lifted/*.optimized`) were added inside the existing run folders `results/lemons/contrastive_field_{replay,clean}`. Earlier outputs were not changed, with one exception:
+  - The `lifted/*.distilled.npz` file is rewritten by every `train-field` run (the filename is not keyed by field id). The E6/E6U runs rewrote it with the same F2 trajectory as before (replay validation loss 0.1882 → 0.1758; clean 0.2060 → 0.1951).
+- E7 reused the earlier default fields: replay `5f6b4c4fd32202c4`, clean `5139ca70794c06e5`.
+- All `_argmax` arms exit 0 on both geometries. E10 is NOT_RUN (no bootstrap).
+
+### Evaluation against the Grounded SAM 2 reference
+- **Reference:** `tools/build_reference_annotations.py` → `results/lemons/reference_gsam2`, with `verified: false`. These numbers measure **agreement with Grounded SAM 2, not accuracy**.
+- **2D only:** visible-mask metrics in the 14 registered views. These are the same views the features were lifted from, so they are not held out.
+- Instance counts are summed over views (38 reference instances in total).
+
+| arm (`_argmax`) | replay: semantic IoU raw / refined | replay: instance F1@0.5 (P/R), PQ | clean: semantic IoU raw / refined | clean: instance F1@0.5 (P/R), PQ |
+|---|---|---|---|---|
+| E1 global, no diffusion, CC | 0.765 / 0.765 | 0.739 (0.630/0.895), 0.533 | 0.761 / 0.761 | 0.707 (0.574/0.921), 0.514 |
+| E2 + multiscale fusion | 0.737 / 0.737 | 0.625 (0.473/0.921), 0.459 | 0.753 / 0.753 | 0.609 (0.455/0.921), 0.459 |
+| E3 + graph diffusion | 0.737 / 0.316 | 0.406 (0.284/0.711), 0.250 | 0.753 / 0.294 | 0.329 (0.225/0.605), 0.212 |
+| E4 Stage D optimised field | 0.656 / 0.206 | 0.375, 0.240 | 0.666 / 0.175 | 0.323, 0.203 |
+| E5 joint HDBSCAN (raw DINO) | 0.737 / 0.316 | 0.397, 0.248 | 0.753 / 0.294 | 0.299, 0.197 |
+| E6 / E6U / E7 (embedding) | same as E5 | 0.397, 0.248 | same as E5 | 0.299, 0.197 |
+| E8D signed partition (direct) | 0.737 / 0.316 | 0.231, 0.142 | 0.753 / 0.294 | 0.236, 0.144 |
+| E8 signed + E7 field | 0.737 / 0.316 | 0.198, 0.127 | 0.753 / 0.294 | 0.210, 0.145 |
+| E9 + competitive growth | 0.737 / 0.316 | 0.023, 0.017 | 0.753 / 0.294 | 0.000, 0.000 |
+
+### Findings
+- **Direct lifting works best.** The global-scale direct lift (E1) agrees best with the reference on both geometries. The clean RGB-only geometry is within about 0.03 of the mask-trained replay.
+- **Multiscale fusion trades precision for recall:** semantic precision 0.89 → 0.80 (replay) and 0.91 → 0.82 (clean).
+- **Diffusion over-expands the foreground (negative result).** With argmax seeds, the refined foreground doubles (replay 5,473 → 10,317 Gaussians) and its precision drops to about 0.3, with recall about 0.98. With the spec's seeds (background only) diffusion is harmless: refined IoU 0.746 / 0.752.
+- **Stage D feature optimisation lowers agreement:** raw IoU 0.656 / 0.666.
+- **Joint clustering ignores the embedding.** E5, E6, E6U and E7 give the same instances: 99.9% label agreement on replay. In `hdbscan_instances`, positions are in units of median Gaussian spacing (fruit boxes span 11–19 units), while the PCA'd features are scaled to unit RMS. So features contribute about one spacing unit and clustering is almost purely spatial. The comparison cannot test the embedding as implemented. The weighting was not re-tuned after seeing these results.
+- **The signed partition is worse than connected components.** Unassigned fruit candidates are 0.39–0.66 of the total. Competitive growth (E9) produces large merged regions with almost no matches.
+- Visualizations per arm: `queries/<arm>_argmax/visualizations/*_panels.png` (raw relevance and refined semantics use a scene-wide 1–99.9 percentile colour range, stated in the caption; instances + OBBs). 2D zero-shot heatmaps: `results/lemons/contrastive_field_text/language_check/`.
+
+### Remaining limitations
+- **Reference:** Grounded SAM 2 predictions, not verified ground truth. Evaluation is on training views only, and there is no 3D ground truth. Single scene. The replay geometry is mask-trained and is not evidence of a clean pipeline; the clean RGB-only geometry is.
+- **Threshold:** the spec's 0.10 seed margin yields no supported target in this feature space. The `_argmax` setting is a documented deviation.
+- **Code issues:**
+  - The distilled field filename is not keyed by field id.
+  - The joint feature weight makes embeddings nearly inert.
+  - F5 bootstrap is still not implemented.
+- **Tests:** fruit3dgspp 117 (115 OK, 2 opt-in skipped) with `OMP_NUM_THREADS=1`; real-model 4/4 OK in loopmap; legacy 74/74 OK. Nothing committed or pushed.
+
+## Follow-up 2026-12-17 (c): registration audit, per-checkpoint reports, held-out views
+
+### Why the checkpoints have 14 of 24 views
+- `tools/inspect_registration.py` → `results/lemons/registration_report/report.md` (per-image thumbnails, exposure statistics, matching and reconstruction evidence).
+- **It is COLMAP registration, not loader filtering:**
+  - `sparse/0` holds 14 images, and so do the two models in the matching folder (`reconstruction/0`, `0_rot`).
+  - Both checkpoints were trained with `eval=False`, and the 3DGS loader reads every image in `sparse/0`. Both `cameras.json` files list exactly those 14.
+- **The matching graph is disconnected.** Every image has 2048 SuperPoint keypoints, but the verified view graph splits into four groups:
+  - 14 images: the registered ones.
+  - 6 images: `rgb_018`–`023`.
+  - 3 images: `rgb_015`–`017`.
+  - 1 image: `rgb_007`, which has no candidate pair at all.
+- **No candidate pairs to the registered set.** None of the 10 excluded images has a candidate pair with a registered image in `pairs.txt` (deep-image-matching `matching_lowres` pre-selection).
+- **Exposure does not separate them.** Luminance mean 108–138 vs 110–142, saturation ≤ 0.16 vs ≤ 0.19, Laplacian variance 69–196 vs 80–224.
+- **Visual observation (not tested):**
+  - All registered views are upside down (180° roll).
+  - `rgb_007` and `rgb_015`–`017` are upright; `rgb_018`–`023` are rotated 90°.
+  - `rgb_015`–`017` show a different background.
+  - The matcher ran with `upright: null` and no rotation handling. A plausible cause is roll-dependent matching failure and/or a moved tree. Not verified (it would need re-matching with rotated inputs).
+
+### Per-checkpoint reports
+- `tools/summarize_evaluation.py` → `results/lemons/evaluation_reports/{clean_rgbonly,replay_masktrained}.md`.
+- For each checkpoint and each of its 16 configurations:
+  - The configuration as recorded in the manifest.
+  - Raw and refined semantic IoU, precision and recall.
+  - Predicted 3D instances and 2D instance counts (predicted vs reference).
+  - TP/FP/FN, instance precision, recall and F1, PQ, merges and splits.
+  - The full per-view table.
+- Pooling uses the new `fruit3dgspp.evaluation.pool_view_metrics`, which `evaluate` now also writes.
+- `evaluate` writes `reference_status`: the Grounded SAM 2 reference is labelled "UNVERIFIED diagnostic reference, not ground truth".
+- These reports were generated from the run folders while those were in the desktop trash (see the incident below).
+
+### Held-out view evaluation (implemented, not yet run on real data)
+- **Rule:** `views.holdout` (explicit names) and `views.holdout_every` / `holdout_offset`, a rule on sorted registered names fixed before results. Module: `src/fruit3dgspp/views.py`.
+- **Enforcement:** `_load_geometry(..., split="features")` is the only camera source of every stage (a test checks that no stage bypasses it). It returns only the non-held-out cameras. So lift, observe, build-graph free-space evidence, mine-pairs, train-field (including F2 validation views), optimize-features and query seeds never see held-out views.
+- **No mixing:** the camera hash is that of the feature list, so a held-out run's fields can never pass a full-view run's hash check. With no hold-out the hash is unchanged, so earlier runs stay valid.
+- **Evaluate and visualize:** `evaluate` scores lifted and held-out views and writes `aggregate_by_split`; `visualize` also renders every held-out view (`*_heldout_panels.png`).
+- **Thresholds are not selected on data:** argmax margin 0, foreground 0.5.
+- **The geometry is not held out:** the frozen Gaussians were optimised on all 14 views (the replay also used their masks). Held-out means held out from the feature pipeline only.
+- **Launcher:** `GLOBAL_SET` applies overrides to every stage. `--set` is now repeatable: previously a second `--set` silently replaced the first.
+- **Proposed split:** `views.holdout_every=4 views.holdout_offset=2` holds out `rgb_002`, `rgb_006` and `rgb_011` (11 feature views).
+- **Not run yet:** it needs about 10–14 GB per checkpoint, and 7.6 GB is free.
+
+### Incident: run folders in the trash
+- `Fruit3DGS/results` was moved to the desktop trash at 2026-12-17 22:49:47 (trashinfo `DeletionDate`). This was not a command of this session.
+- The trashed copy is complete (38 GB): both contrastive runs, the text check, `reference_gsam2`, `replay_sig30k`, `replay_sig30k_v2`.
+- The current `results/lemons/` holds only the registration and evaluation reports written afterwards. Nothing was restored or deleted.
+
+### Tests
+- fruit3dgspp 126 (124 OK, 2 opt-in skipped) with `OMP_NUM_THREADS=1`.
+- New: `test_views.py` (rule, split, hash separation, no-bypass guard, pooling) and a CLI repeated `--set` test.
+
+## Follow-up 2026-12-17 (d): 3-class semantic debugger (implemented, not yet run on real data)
+Spec: `Fruit3DGSpp_3Class_Semantic_Debugger_Spec.md`.
+- **Question:** does the lifted field carry 3D-consistent fruit / leaf / branch semantics? No instance reasoning, training, masks or geometry change.
+
+### Commands and modules
+- **New commands:**
+  - `encode-classes` (modern env): the 9 prompts encoded verbatim through `encode_queries`, which also records dino.txt's trained `logit_scale_exp`.
+  - `semantic-debug` (legacy env): `--field-id direct|optimized|distilled` selects the lifted variant. A contrastive field id is refused, because it is not in the text space.
+- **Config and launcher:** config `configs/fruit3dgspp/semantic_debugger.yaml`; launcher `experiments/fruit3dgspp/run_semantic_debugger.sh` (extract → encode-classes → lift → semantic-debug).
+- **Computation:** `src/fruit3dgspp/reasoning/semantic_debug.py` (numpy only):
+  - class embedding t_c = normalize(mean of normalized prompt embeddings);
+  - p = softmax(cos/τ), confidence = max p, entropy −Σ p log max(p, ε);
+  - streaming per-view consistency: views, agreement, mass-weighted agreement, top-2 probability margin mean/variance, per-class probability variance;
+  - summaries.
+- **Orchestration, rendering and exports:** `src/fruit3dgspp/semantic_debugger.py`.
+
+### Temperature
+- τ = 1 / exp(logit_scale) of dino.txt by default, i.e. the model's own trained temperature.
+- It was not chosen on any data; `semantic_debugger.temperature > 0` overrides it.
+
+### Consistency source
+- The stored `observations/<space>` when present (new `Observations.view(k)` accessor).
+- Otherwise streamed per feature view with the production `view_patch_contributions` + `view_records` (threshold `lifting.min_view_support`); only 3 cosines per observation are kept.
+- Agreement compares each view's argmax with the Gaussian's lifted-field argmax.
+
+### Rendering
+- New `visualization.render_channels`: coverage-normalised multi-channel render over supported Gaussians, in one feature-field pass. `render_scalar` now delegates to it with the same maths.
+- Rerendered probabilities are convex combinations and sum to 1 (GPU test).
+- Fixed colour ranges: probabilities [0,1], confidence [1/3,1], entropy [0, ln 3].
+
+### Reference diagnostic
+- Optional `semantic_debugger.reference_dir`: fruit IoU, precision and recall of the rerendered hard maps, plus the class distribution on reference-fruit pixels.
+- Labelled "DIAGNOSTIC ONLY" and, when not verified, "UNVERIFIED reference".
+- Nothing is tuned on it.
+
+### Other changes
+- `_load_text(verbatim=, with_meta=)`.
+
+### Tests
+- `tests/fruit3dgspp/test_semantic_debugger.py`, 17 tests:
+  - formulas, consistency against a hand-computed example, exports, view images;
+  - GPU render check;
+  - config and CLI;
+  - stage integration on the synthetic run folder with the strict mask audit;
+  - BLOCKED without encode-classes;
+  - reference diagnostic with an ignore mask.
+- fruit3dgspp suite: 143 (141 OK, 2 opt-in skipped).
+
+### Not run yet
+- The real run was not executed: the user runs experiments.
+- Disk estimate for `output/lemons_rgbonly` (321,426 Gaussians, 14 views): features 0.10 GB + lifted field 1.32 GB + outputs about 0.4 GB.

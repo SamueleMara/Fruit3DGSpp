@@ -1,0 +1,78 @@
+# Fruit3DGS++ mask-free pipeline: initial experimental settings, NOT validated optima.
+# Every key is documented in src/fruit3dgspp/config.py (DEFAULTS); unknown keys fail.
+pipeline: mask_free
+geometry:
+  iteration: -1
+  resolution: -1
+  allow_nonmetric: true      # perception evaluation only
+  metric_validated: false
+  depth_manifest: ""         # optional RGB-D manifest (src/fruit3dgspp/depth.py); "" = RGB only
+features:
+  visual_backend: dinov3
+  language_backend: dino_txt
+  # Local files only; nothing is downloaded. Paths for this machine:
+  dinov3_repo: /home/samuelemara/loopmap/submodules/dinov3
+  visual_weights: /home/samuelemara/ForceArtGS/checkpoints/dinov3/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth
+  # dinov3_vitl16_dinotxt_vision_head_and_text_encoder-a442d8f5.pth: official URL answers 403 (gated by
+  # Meta's access form); only unofficial mirrors exist on Hugging Face (not used) -> BLOCKED
+  language_weights: ""
+  # official https://dl.fbaipublicfiles.com/dinov3/thirdparty/bpe_simple_vocab_16e6.txt.gz,
+  # downloaded 2026-12-16, gzip -t ok, sha256 924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a
+  bpe_vocab: /home/samuelemara/.cache/fruit3dgspp/dinov3/bpe_simple_vocab_16e6.txt.gz
+  language_patch_source: head
+  long_side: 0
+  fit: stretch
+  scales: [1]                # 1 = global full frame; add 2, 4 for tiled local scales (own feature spaces)
+  tile_tokens: 32
+  tile_overlap_tokens: 8
+  cache_dtype: float16
+  compression: none          # none | pca (query on the PCA latents; run `compress` first)
+  compression_dim: 64
+lifting:
+  contributor_mode: full     # exact: renderer transpose over all contributors
+  aggregation: pixel_weighted
+  feature_grid_mode: patch_area
+  channel_chunk: 64
+  min_view_support: 0.05
+  min_support: 0.5
+  min_views: 1
+  robust: none               # none | view_cosine (second pass down-weighting disagreeing views)
+  depth_confidence: false    # needs geometry.depth_manifest
+  depth_sigma_rel: 0.05
+  optimize: false            # run Stage D (feature-only optimisation) inside `run`
+optimize:
+  epochs: 5
+  lr: 0.001
+  anchor_weight: 0.1
+  val_every: 5               # every 5th camera is a feature-supervision validation view
+  min_coverage: 0.5
+  param_device: cpu
+query:
+  temperature: 0.07
+  seed_margin: 0.02
+  field_variant: direct      # direct | optimized
+semantic:
+  diffusion: true
+  affinity: geometry_visual_color_surface
+  k_neighbors: 16
+  radius_policy: local_spacing
+  radius_factor: 3.0
+  lambda_graph: 1.0
+  confidence_half_views: 2.0
+  foreground_threshold: 0.5
+instances:
+  method: connected_components   # connected_components | hdbscan_spatial | hdbscan_joint |
+                                 # boundary_aware_fragments | ncut | seeded_microcluster | hybrid_legacy
+  min_cluster_size: 30
+  normal_source: pca_covariance_fallback
+  use_concavity: true
+  merge_threshold: 0.5
+  separate_threshold: 0.2
+  region_growing: false
+  contrastive_bootstrap: false
+  hybrid_labels: ""          # arm H only (pipeline: hybrid)
+execution:
+  seed: 42
+  fail_on_camera_change: true
+  fail_on_geometry_change: true
+  require_no_mask_access: true

@@ -1,0 +1,144 @@
+# Fruit3DGS++ query-independent contrastive Gaussian feature field
+# (Fruit3DGSpp_Contrastive_3D_Feature_Field_Implementation.md, spec section 11).
+# Starting values, NOT validated optima. Every key is documented in
+# src/fruit3dgspp/config.py (DEFAULTS); unknown keys fail. Differences from the
+# spec's proposed block: features.multiscale/tile_overlap -> scales/tile_tokens/
+# tile_overlap_tokens (token units); storage dtype = cache_dtype; semantic.*
+# score keys live under query.* (score_mode, margin_temperature, positive/
+# negative_margin); core/candidate thresholds and growth gates under signed.*;
+# training.optimize_language is not a key (the language field is never trained).
+pipeline: mask_free
+geometry:
+  iteration: -1
+  resolution: -1
+  allow_nonmetric: true      # perception evaluation only
+  metric_validated: false
+  depth_manifest: ""         # optional RGB-D manifest (src/fruit3dgspp/depth.py); "" = RGB only
+features:
+  visual_backend: dinov3
+  language_backend: dino_txt
+  # Local files only; nothing is downloaded. Paths for this machine:
+  dinov3_repo: /home/samuelemara/loopmap/submodules/dinov3
+  visual_weights: /home/samuelemara/ForceArtGS/checkpoints/dinov3/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth
+  # official signed link from Meta's DINOv3 access form (dinov3.llamameta.net), downloaded 2026-12-17,
+  # 2,253,936,683 bytes, sha256 prefix a442d8f5 (matches the torch-hub filename suffix)
+  language_weights: /home/samuelemara/.cache/torch/hub/checkpoints/dinov3_vitl16_dinotxt_vision_head_and_text_encoder-a442d8f5.pth
+  # official https://dl.fbaipublicfiles.com/dinov3/thirdparty/bpe_simple_vocab_16e6.txt.gz,
+  # downloaded 2026-12-16, gzip -t ok, sha256 924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a
+  bpe_vocab: /home/samuelemara/.cache/fruit3dgspp/dinov3/bpe_simple_vocab_16e6.txt.gz
+  # backbone = the third get_class_and_patch_tokens output, the one the official zero-shot
+  # segmentation notebook (dinov3 notebooks/dinotxt_segmentation_inference.ipynb, encode_image)
+  # compares with text: chosen on that upstream basis. It is the raw DINOv3 visual space (same call,
+  # same weights; per-token cosine 1.00000 on real images), so text queries read the already lifted
+  # visual fields. Disclosure: a head-vs-backbone comparison against Grounded-SAM-2 reference masks
+  # (diagnostic, not GT) was computed before this was set; it agrees with the upstream choice
+  # (tools/check_language_model.py, results/lemons/contrastive_field_text/language_check).
+  language_patch_source: backbone
+  long_side: 0
+  fit: stretch
+  scales: [1, 2, 4]          # global + tiled local2 / local4 (own feature spaces)
+  tile_tokens: 32
+  tile_overlap_tokens: 8
+  cache_dtype: float16
+  compression: none          # none | pca (query on the PCA latents; run `compress` first)
+  compression_dim: 64
+lifting:
+  contributor_mode: full     # exact: renderer transpose over all contributors (no top-K)
+  aggregation: pixel_weighted
+  feature_grid_mode: patch_area
+  channel_chunk: 64
+  min_view_support: 0.05
+  min_support: 0.5
+  min_views: 1
+  robust: none
+  depth_confidence: false
+  depth_sigma_rel: 0.05
+  optimize: false
+observations:                # M2: exact sparse contributions + retained per-view observations
+  periods: [8, 16, 32]
+  verify_views: 1
+  spaces: training           # scales of training.visual_scales (what train-field reads)
+graph:                       # M3: query-independent surface graph
+  spacing_k: 12
+  k_neighbors: 24
+  radius_relative: 3.0
+  mutual: true
+  normal_max_ratio: 0.2
+  depth_tol: 2.0
+  acc_min: 0.9
+  samples: 5
+  min_samples: 2
+  min_pixel_separation: 2.0
+  visual_space: global
+pairs:                       # M3: LOCAL+ / FRAGMENT+ / BOUNDARY- (no text, no masks)
+  positive_quantile: 0.25
+  discontinuity_quantile: 0.90
+  min_independent_views: 2
+  min_shared_views: 1
+  allow_unknown_negatives: false
+  min_cue_samples: 1000
+  fragment_max_size: 300
+  min_interface_support: 3
+  fragment_pairs_per_interface: 8
+  block_factor: 50
+  diagnostic_every: 5
+training:                    # M4: F2 distillation + F3/F4 projector
+  optimize_visual: true
+  distill_epochs: 3
+  feature_lr: 0.001
+  instance_input: distilled
+  visual_scales: [1]
+  projector_hidden: 128
+  instance_dim: 64
+  projector_lr: 0.001
+  temperature: 0.1
+  anchors_per_batch: 256
+  max_positives: 4
+  max_negatives: 16
+  steps_per_phase: 1000
+  detach_visual_for_instance: true
+  bootstrap_rounds: 0
+query:
+  temperature: 0.07          # softmax mode only
+  seed_margin: 0.02          # softmax mode only
+  field_variant: direct
+  score_mode: margin_sigmoid # s+ - s-, per-scale fusion over valid scales
+  margin_temperature: 0.1
+  positive_margin: 0.10
+  negative_margin: -0.10
+  min_seed_views: 2
+semantic:
+  diffusion: true
+  affinity: geometry_visual_color_surface
+  k_neighbors: 16
+  radius_policy: local_spacing
+  radius_factor: 3.0
+  lambda_graph: 1.0
+  confidence_half_views: 2.0
+  foreground_threshold: 0.5
+instances:
+  method: signed_fragment_merge  # needs build-graph + mine-pairs; --field-id selects e_i
+  min_cluster_size: 30
+  normal_source: pca_covariance_fallback
+  use_concavity: true
+  region_growing: false          # legacy G4 growth (signed.growth is used by signed_fragment_merge)
+  contrastive_bootstrap: false
+signed:                      # M6
+  core_threshold: 0.7
+  candidate_threshold: 0.4
+  fragment_affinity_quantile: 0.5
+  fragment_max_size: 300        # structural bound (unbounded unions percolate over the kNN graph)
+  merge_neutral: 0.5
+  merge_margin: 0.05
+  min_interface_support: 3
+  min_interface_nodes: 2
+  min_component_support: 10
+  growth: true
+  growth_min_score: 0.6
+  growth_margin: 0.1
+  growth_max_iters: 10
+execution:
+  seed: 42
+  fail_on_camera_change: true
+  fail_on_geometry_change: true
+  require_no_mask_access: true

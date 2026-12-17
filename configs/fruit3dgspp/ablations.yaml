@@ -1,0 +1,111 @@
+# Fruit3DGS++ matched-geometry ablation arms (spec section 14, E1/E2).
+#
+# Read by tools/run_ablations.py. Every arm is a list of `--set` overrides on
+# top of the base config (default.yaml) and runs on the SAME frozen checkpoint
+# and cameras. Initial experimental settings, NOT validated optima.
+#
+# scope (what the arm changes, hence what it may share with the base run <out>):
+#   downstream  query + instances on the base run's lifted fields; own query id
+#   lift        own run folder <out>/ablations/<arm>; features/ and text/ are
+#               symlinked from <out>, the lift is redone with the overrides
+#   extract     own run folder; features are re-extracted (modern env)
+# requires: commands that must have run on the arm's run folder first
+#   (optimize-features, compress --dims ...).
+# needs: config keys the user must provide (no default exists, e.g. a
+#   legacy instance-label file or an RGB-D depth manifest); the arm fails if
+#   they are not given with --set.
+#
+# Exact full-contributor lifting is the only lift (no top-K arm by design).
+# Arms A (original Fruit3DGS) and B (SAM3) are the legacy mask-based pipeline
+# and are not run by this tool.
+
+arms:
+  # ---------------------------------------------------------------- E1
+  C_direct_query_spatial:
+    scope: downstream
+    set: [semantic.diffusion=false, instances.method=connected_components]
+  D_diffusion_spatial:
+    scope: downstream
+    set: [semantic.diffusion=true, instances.method=connected_components]
+  E_dual_field_joint:
+    scope: downstream
+    set: [semantic.diffusion=true, semantic.affinity=geometry_visual_color_surface,
+          instances.method=hdbscan_joint]
+  F_fragments_growth:
+    scope: downstream
+    set: [semantic.diffusion=true, instances.method=boundary_aware_fragments,
+          instances.region_growing=true]
+  G_fragments_growth_bootstrap:
+    scope: downstream
+    set: [semantic.diffusion=true, instances.method=boundary_aware_fragments,
+          instances.region_growing=true, instances.contrastive_bootstrap=true]
+  H_hybrid_legacy_instances:
+    scope: downstream
+    set: [pipeline=hybrid, instances.method=hybrid_legacy]
+    needs: [instances.hybrid_labels]   # per-Gaussian legacy ids in checkpoint order (.npy or cluster PLY)
+
+  # ---------------------------------------------------------------- E2: semantic graph
+  graph_off:
+    scope: downstream
+    set: [semantic.diffusion=false]
+  graph_geometry:
+    scope: downstream
+    set: [semantic.affinity=geometry]
+  graph_geometry_visual:
+    scope: downstream
+    set: [semantic.affinity=geometry_visual]
+  graph_geometry_visual_color:
+    scope: downstream
+    set: [semantic.affinity=geometry_visual_color]
+  graph_geometry_visual_color_surface:
+    scope: downstream
+    set: [semantic.affinity=geometry_visual_color_surface]
+
+  # ---------------------------------------------------------------- E2: instance methods
+  inst_hdbscan_spatial:
+    scope: downstream
+    set: [instances.method=hdbscan_spatial]
+  inst_seeded_microcluster:
+    scope: downstream
+    set: [instances.method=seeded_microcluster]
+  inst_ncut:
+    scope: downstream
+    set: [instances.method=ncut]
+  inst_fragments_pca_normals_only:
+    scope: downstream
+    set: [instances.method=boundary_aware_fragments, instances.normal_source=pca]
+
+  # ---------------------------------------------------------------- E2: lifting / features
+  lift_view_balanced:
+    scope: lift
+    set: [lifting.aggregation=view_balanced]
+  lift_robust_view_cosine:
+    scope: lift
+    set: [lifting.robust=view_cosine]
+  lift_depth_confidence:
+    scope: lift
+    set: [lifting.depth_confidence=true]
+    needs: [geometry.depth_manifest]
+  feature_optimization:
+    scope: downstream
+    set: [query.field_variant=optimized]
+    requires: [optimize-features]
+  pca32:
+    scope: downstream
+    set: [features.compression=pca, features.compression_dim=32]
+    requires: [compress --dims 32]
+  pca64:
+    scope: downstream
+    set: [features.compression=pca, features.compression_dim=64]
+    requires: [compress --dims 64]
+  pca128:
+    scope: downstream
+    set: [features.compression=pca, features.compression_dim=128]
+    requires: [compress --dims 128]
+  pca256:
+    scope: downstream
+    set: [features.compression=pca, features.compression_dim=256]
+    requires: [compress --dims 256]
+  tiled_extraction:
+    scope: extract
+    set: ["features.scales=[1,2,4]"]

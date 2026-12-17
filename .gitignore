@@ -1,0 +1,31 @@
+# Ignore unwanted folders
+data/temp/
+logs/
+
+*.pyc
+.vscode
+output
+results/
+build
+tensorboard_3d
+screenshots
+
+# Backups
+*.zip
+
+# Build artifacts
+__pycache__/
+*.pyc
+*.so
+*.egg-info/
+build/
+dist/
+
+# Personal / debug folders
+debug_masks_instances/
+old_scripts/
+istruzioni/
+samuele/
+
+# Project website: separate repository (SamueleMara/Fruit3DGS-project), kept locally only
+docs/

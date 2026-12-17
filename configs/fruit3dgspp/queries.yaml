@@ -1,0 +1,7 @@
+# Example query sets (labels for --prompt / --negative-prompts). Not tuned.
+lemon:
+  prompt: [lemon]
+  negative_prompts: [leaf, branch, stem, background]
+apple:
+  prompt: [apple]
+  negative_prompts: [leaf, branch, trunk, grass, sky, background]
