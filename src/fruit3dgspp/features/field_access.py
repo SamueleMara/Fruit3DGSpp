@@ -74,13 +74,20 @@ class FieldView:
             out[idx[s:s + 100000]] = self.rows(idx[s:s + 100000])
         return out
 
-    def text_cos(self, T, chunk=262144):
-        """[N, C] float32 cosine with text vectors (NaN for invalid rows)."""
+    def text_cos(self, T, chunk=262144, desc=None):
+        """[N, C] float32 cosine with text vectors (NaN for invalid rows).
+
+        desc: if given, a progress bar with this label over the row chunks.
+        """
         T = np.asarray(T, dtype=np.float32)
         N = len(self.valid)
         cos = np.full((N, T.shape[0]), np.nan, dtype=np.float32)
         idx = np.nonzero(self.valid)[0]
-        for s in range(0, idx.size, chunk):
+        starts = range(0, idx.size, chunk)
+        if desc:
+            from fruit3dgspp.progress import progress
+            starts = progress(starts, desc, unit="chunk")
+        for s in starts:
             r = idx[s:s + chunk]
             if self.kind == "full":
                 cos[r] = np.asarray(self.features[r], dtype=np.float32) @ T.T

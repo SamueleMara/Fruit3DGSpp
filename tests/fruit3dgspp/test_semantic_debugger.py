@@ -22,6 +22,7 @@ import numpy as np
 import _setup  # noqa: F401
 from fruit3dgspp.config import load_config
 from fruit3dgspp.contracts import TextEmbeddings
+from fruit3dgspp.io import read_json
 from fruit3dgspp.reasoning import semantic_debug as SD
 from test_lifting import HAVE_FEATURES, _camera, _random_gaussians
 
@@ -76,7 +77,9 @@ class ProbabilityTests(unittest.TestCase):
         np.testing.assert_allclose(r["prob"][[0, 1, 3]].sum(axis=1), 1.0, atol=1e-12)
         self.assertEqual(r["predicted_class"].tolist(), [0, 0, -1, 2])
         self.assertAlmostEqual(r["confidence"][0], p0.max())
-        self.assertAlmostEqual(r["entropy"][0], -np.sum(p0 * np.log(p0 + 1e-12)))
+        self.assertAlmostEqual(r["entropy"][0], -np.sum(p0 * np.log(p0)))
+        one_hot = SD.class_probabilities(np.array([[1.0, 0.0, 0.0]]), 0.001)
+        self.assertEqual(one_hot["entropy"][0], 0.0)                         # never negative
         self.assertAlmostEqual(r["entropy"][1], math.log(3.0), places=9)      # uniform: max entropy
         self.assertAlmostEqual(r["confidence"][1], 1.0 / 3.0)
         self.assertTrue(np.all(np.isnan(r["prob"][2])) and np.isnan(r["entropy"][2]))
@@ -343,10 +346,10 @@ class StageTests(unittest.TestCase):
         sel = even & valid
         np.testing.assert_allclose(z["agreement_rate"][sel], np.where(self.is_fruit[sel], 1.0, 0.5))
         self.assertTrue(np.all(np.isnan(z["agreement_rate"][~even])))
-        hist = json.load(open(os.path.join(d, "summary", "class_histogram.json")))
+        hist = read_json(os.path.join(d, "summary", "class_histogram.json"))
         self.assertEqual(hist["unsupported"], int((~valid).sum()))
         self.assertEqual(hist["classes"]["branch"]["count"], 0)
-        self.assertIn("semantic_debug", json.load(open(os.path.join(self.out, "manifest.json")))["stages"])
+        self.assertIn("semantic_debug", read_json(os.path.join(self.out, "manifest.json"))["stages"])
 
     def test_blocked_without_class_embeddings(self):
         os.remove(os.path.join(self.out, "text", "classes.json"))

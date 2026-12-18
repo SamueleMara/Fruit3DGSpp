@@ -11,7 +11,7 @@ Notation (C = 3 classes, N Gaussians, D feature dimension):
     s_i^c   cos(f_i, t_c) of the lifted (unit) feature f_i
     p_i^c   softmax_c(s_i^c / tau)
     q_i     max_c p_i^c                         (confidence)
-    H_i     -sum_c p_i^c log(p_i^c + eps)       (entropy, nats; max log C)
+    H_i     -sum_c p_i^c log(max(p_i^c, eps))  (entropy, nats; in [0, log C])
 Per view k with a retained observation v_ik (unit, see features.observations):
     p_ik^c  softmax_c(cos(v_ik, t_c) / tau)
     A_i     fraction of the views V_i whose argmax_c p_ik^c equals argmax_c p_i^c
@@ -87,9 +87,14 @@ def softmax_rows(z):
     return e / np.sum(e, axis=1, keepdims=True)
 
 
-def entropy_rows(p, eps=1e-12):
-    """-sum_c p log(p + eps) per row (nats)."""
-    return -np.sum(p * np.log(p + eps), axis=1)
+def entropy_rows(p, eps=1e-12, axis=1):
+    """Shannon entropy -sum_c p log p along `axis` (nats, in [0, log C]).
+
+    eps only guards log(0) (0 log 0 = 0). It is written as log(max(p, eps)),
+    not the spec's log(p + eps), because the latter is slightly negative for
+    one-hot rows; for p >> eps the two agree.
+    """
+    return -np.sum(p * np.log(np.maximum(p, eps)), axis=axis)
 
 
 def class_probabilities(cos, tau, eps=1e-12):

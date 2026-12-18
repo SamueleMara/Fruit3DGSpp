@@ -38,6 +38,7 @@ import os
 import numpy as np
 
 from fruit3dgspp.io import write_json
+from fruit3dgspp.progress import progress
 from fruit3dgspp.reasoning import semantic_debug as SD
 
 
@@ -91,7 +92,7 @@ def write_table(cols, ddir, export_csv):
         w = csv.writer(f)
         w.writerow(names)
         N = len(cols["gaussian_id"])
-        for s in range(0, N, 50000):
+        for s in progress(range(0, N, 50000), "[semantic-debug] CSV", unit="chunk"):
             block = []
             for n in names:
                 a = cols[n][s:s + 50000]
@@ -120,7 +121,7 @@ def write_plys(cols, ddir, colors, n_cams):
              "view_support_3d.ply": _scalar_colors(nv, 0.0, float(max(n_cams, 1)), grey)}
     fields = [(n, a) for n, a in cols.items() if n not in ("x", "y", "z")]
     paths = []
-    for name, rgb in specs.items():
+    for name, rgb in progress(list(specs.items()), "[semantic-debug] PLY export", unit="file"):
         dt = [("x", "f4"), ("y", "f4"), ("z", "f4"), ("red", "u1"), ("green", "u1"), ("blue", "u1")] + \
              [(n, a.dtype.str) for n, a in fields]
         v = np.empty(len(pred), dtype=dt)
@@ -186,7 +187,7 @@ def render_view_maps(cam, gaussians, pipe, sem, min_known):
     Pz = np.nan_to_num(P)
     hard = np.where(covered, np.argmax(Pz, axis=0), -1)
     conf = np.where(covered, Pz.max(axis=0), np.nan)
-    ent = np.where(covered, -np.sum(Pz * np.log(Pz + 1e-12), axis=0), np.nan)
+    ent = np.where(covered, SD.entropy_rows(Pz, axis=0), np.nan)
     return {"P": P, "hard": hard, "confidence": conf, "entropy": ent, "coverage": cov}
 
 
@@ -357,7 +358,7 @@ def stage_semantic_debug(dataset, geometry, out, cfg, debug_out=None):
             _, held, vinfo = P._view_split(scene, cfg)
             fv = load_field_view(out, space, g_hash, c_hash, cfg)
             check_same_space(fv.space_id, text.space_id)
-            cos = fv.text_cos(T)
+            cos = fv.text_cos(T, chunk=32768, desc="[semantic-debug] class scores")
             sem = SD.class_probabilities(cos, tau)
             log("[semantic-debug] {} Gaussians, {} supported; tau {:.5f} ({})".format(
                 len(cos), int(sem["supported"].sum()), tau, tau_src))
@@ -365,8 +366,10 @@ def stage_semantic_debug(dataset, geometry, out, cfg, debug_out=None):
             if sd["consistency"]:
                 acc = SD.ViewConsistency(sem["predicted_class"], tau)
                 gen = consistency_views(out, space, g_hash, c_hash, cams, gaussians, cfg, sd["consistency_source"], log)
-                for name, ids, mass, feats in gen:
+                for name, ids, mass, feats in progress(gen, "[semantic-debug] view consistency", total=len(cams),
+                                                       unit="view"):
                     acc.add(ids, chunk_cos(feats, T), mass)
+                    log("[semantic-debug] consistency {}: {} observations".format(name, len(ids)))
                 cons = acc.result()
                 src_used = sd["consistency_source"]
             means = scene_geometry_arrays(gaussians)["means"]
@@ -377,7 +380,8 @@ def stage_semantic_debug(dataset, geometry, out, cfg, debug_out=None):
             if sd["export_views"]:
                 pipe = default_pipe()
                 sel = cams if sd["views"] <= 0 else cams[:int(sd["views"])]
-                for split, cam in [("lifted", c) for c in sel] + [("heldout", c) for c in held]:
+                todo = [("lifted", c) for c in sel] + [("heldout", c) for c in held]
+                for split, cam in progress(todo, "[semantic-debug] rendering", unit="view"):
                     stem = os.path.splitext(cam.image_name)[0] + ("_heldout" if split == "heldout" else "")
                     vdir = os.path.join(ddir, "views", stem)
                     os.makedirs(vdir, exist_ok=True)
