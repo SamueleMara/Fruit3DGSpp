@@ -14,7 +14,7 @@ import numpy as np
 from fruit3dgspp.contracts import BlockedError
 from fruit3dgspp.features.encoders import (encode_text, extract_language_features, extract_visual_features,
                                            load_language_model, load_visual_encoder)
-from fruit3dgspp.io import feature_dir, sha256_file, write_feature_map, write_json
+from fruit3dgspp.io import feature_dir, sha256_file, write_feature_map, write_json, write_text_embeddings
 
 
 def registered_images(dataset, images_subdir="images"):
@@ -32,6 +32,20 @@ def registered_images(dataset, images_subdir="images"):
             raise FileNotFoundError("registered image missing on disk: {}".format(p))
         out.append((n, p))
     return out
+
+
+def preprocessing_record(cfg):
+    """Preprocessing description stored with (and compared against) every cache entry.
+
+    The extraction scale is added per entry by the caller (dict(rec, scale=s)).
+    """
+    f = cfg["features"]
+    rec = {k: f[k] for k in ("long_side", "fit")}
+    if len(f["scales"]) > 1:
+        rec.update({k: f[k] for k in ("tile_tokens", "tile_overlap_tokens")})
+    rec.update(resize="bicubic(antialias when shrinking)", normalization="imagenet",
+               pad_value_after_norm=0.0, pixel_convention="pixel_centre")
+    return rec
 
 
 def _load_rgb(path):
@@ -70,11 +84,7 @@ def extract_dataset(dataset, run_dir, cfg, images_subdir="images", resume=True, 
     status = {"images": len(images), "timing": {}}
     cache_dtype = cfg["features"]["cache_dtype"]
     scales = sorted(int(s) for s in cfg["features"]["scales"])
-    preprocessing = {k: cfg["features"][k] for k in ("long_side", "fit")}
-    if len(scales) > 1:
-        preprocessing.update({k: cfg["features"][k] for k in ("tile_tokens", "tile_overlap_tokens")})
-    preprocessing.update(resize="bicubic(antialias when shrinking)", normalization="imagenet",
-                         pad_value_after_norm=0.0, pixel_convention="pixel_centre")
+    preprocessing = preprocessing_record(cfg)
 
     language = None
     if cfg["features"]["language_backend"] == "dino_txt":
@@ -151,15 +161,43 @@ def encode_queries(run_dir, cfg, labels):
     """
     model, tokenizer, ident = load_language_model(cfg)
     emb = encode_text(model, tokenizer, ident, labels, cfg["query"]["prompt_templates"], cfg)
-    from fruit3dgspp.io import safe_space_dir
-    base = os.path.join(run_dir, "text", safe_space_dir(emb.space_id) + "__" + "_".join(
-        l.replace(" ", "-") for l in labels)[:120])
-    os.makedirs(os.path.dirname(base), exist_ok=True)
-    np.savez(base + ".npz", vectors=emb.vectors.astype(np.float32))
     # dino.txt's trained CLIP-style temperature (logits = exp(logit_scale) * cos); recorded for
     # consumers that turn cosines into probabilities without choosing a temperature themselves
     ls = getattr(model, "logit_scale", None)
-    write_json(base + ".json", {"labels": emb.labels, "space_id": emb.space_id, "prompts": emb.prompts,
-                                "encoder": ident,
-                                "logit_scale_exp": float(ls.detach().float().exp().item()) if ls is not None else None})
+    base = write_text_embeddings(run_dir, emb, "_".join(l.replace(" ", "-") for l in labels)[:120], {
+        "encoder": ident, "logit_scale_exp": float(ls.detach().float().exp().item()) if ls is not None else None})
     return emb, base
+
+
+def prompt_image_features(path, run_dir, cfg, encoder_cache):
+    """Global-scale raw DINOv3 FeatureMap of one prompt image.
+
+    Reuses <run_dir>/features when an entry of the same file name holds the
+    same image bytes and preprocessing (a registered view: any environment);
+    otherwise encodes the image now with the production extractor (modern
+    environment; nothing is written to the feature cache, whose entries are
+    the reconstructed views only).
+
+    Args:
+        path: prompt image file.
+        run_dir: run folder.
+        cfg: resolved configuration.
+        encoder_cache: dict reused across calls to load the encoder once.
+
+    Returns:
+        (FeatureMap, {"source": "cache" | "encoded", "image_sha256": ...}).
+    """
+    from fruit3dgspp.features.encoders import VISUAL_SPACE_ID
+    from fruit3dgspp.io import read_feature_map
+    name = os.path.basename(path)
+    sha = sha256_file(path)
+    if _cached(run_dir, VISUAL_SPACE_ID, name, sha, dict(preprocessing_record(cfg), scale=1)):
+        fmap, _ = read_feature_map(run_dir, VISUAL_SPACE_ID, name, mmap=False)
+        return fmap, {"source": "cache", "image_sha256": sha}
+    if "visual" not in encoder_cache:
+        encoder_cache["visual"] = load_visual_encoder(cfg)
+    model, ident = encoder_cache["visual"]
+    fmap = extract_visual_features(model, ident, _load_rgb(path), name, cfg, 1)
+    # round trip through the cache dtype: encoded and cached prompts are numerically alike
+    fmap.features = fmap.features.astype(cfg["features"]["cache_dtype"]).astype(np.float32)
+    return fmap, {"source": "encoded", "image_sha256": sha}

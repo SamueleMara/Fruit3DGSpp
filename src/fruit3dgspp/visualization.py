@@ -197,3 +197,31 @@ def caption(image, text):
     im = Image.fromarray(np.concatenate([bar, image], axis=0))
     ImageDraw.Draw(im).text((4, 4), text, fill=(255, 255, 255))
     return np.asarray(im)
+
+
+def token_label_panel(rgb, grid, token_label, colors, alpha=0.55, outline=None):
+    """Photo overlaid with a per-token label map (prompt diagnostics).
+
+    Args:
+        rgb: uint8 [H, W, 3] image at the grid's original size.
+        grid: GridTransform of the image's feature map.
+        token_label: [grid_h * grid_w] int label per token (-1 = no overlay).
+        colors: [L, 3] uint8 colour per label.
+        alpha: overlay opacity.
+        outline: optional [H, W] bool mask whose boundary is drawn in magenta.
+
+    Returns:
+        uint8 [H, W, 3].
+    """
+    from fruit3dgspp.features.grid import pixel_token_index
+    H, W = rgb.shape[:2]
+    idx = pixel_token_index(grid, H, W)
+    lab = np.where(idx >= 0, np.asarray(token_label)[np.maximum(idx, 0)], -1)
+    out = rgb.astype(np.float64).copy()
+    m = lab >= 0
+    out[m] = (1 - alpha) * out[m] + alpha * np.asarray(colors, np.float64)[lab[m]]
+    if outline is not None:
+        from scipy.ndimage import binary_erosion
+        out[outline & ~binary_erosion(outline, iterations=2)] = (255, 0, 255)
+    return np.clip(out, 0, 255).astype(np.uint8)
+

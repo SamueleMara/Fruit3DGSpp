@@ -41,6 +41,7 @@ CHOICES = {
     ("query", "field_variant"): ("direct", "optimized", "distilled"),
     ("semantic_debugger", "consistency_source"): ("auto", "stored", "stream"),
     ("query", "score_mode"): ("softmax", "margin_sigmoid"),
+    ("query", "target_reduce"): ("mean", "max"),
     ("instances", "joint_features"): ("visual", "embedding"),
     ("semantic", "affinity"): ("geometry", "geometry_visual", "geometry_visual_color",
                                "geometry_visual_color_surface", "off"),
@@ -220,6 +221,9 @@ DEFAULTS = {
         "positive_margin": 0.10,
         "negative_margin": -0.10,
         "min_seed_views": 2,
+        # margin_sigmoid s+ over the target labels: "mean" (equivalent text descriptions of one
+        # category) or "max" (several prototypes of one class, e.g. image prompts: nearest prototype)
+        "target_reduce": "mean",
     },
     "semantic": {
         "diffusion": True,
@@ -316,6 +320,23 @@ DEFAULTS = {
         "export_views": True,
         "reference_dir": "",          # optional evaluation-only reference (diagnostic metrics only)
     },
+    # Labelled-image prompt (fruit3dgspp.features.visual_prompt, command encode-image-prompt):
+    # class prototypes pooled from the DINOv3 tokens of annotated prompt images replace the
+    # text vectors of a query; query / instances / evaluate then run unchanged (--image-prompt).
+    "visual_prompt": {
+        "classes": [{"name": "fruit", "values": [1, 255]}],   # label-image pixel values of each class
+        "rest_label": "background",   # class of every other (non-ignored) pixel; "" = ignore them
+        "ignore_values": [],          # pixel values never used
+        "target": "fruit",            # class queried as foreground (a class name or rest_label)
+        "min_purity": 0.5,            # a token is a target sample when the target covers >= this share of
+                                      # its footprint (and more than any other class); mixed tokens are unused
+        "other_min_purity": 0.5,      # the same for every other class (1.0: no target pixel in the token)
+        "target_precedence": False,   # true: target coverage >= min_purity makes a target sample even when
+                                      # the target is not the token's majority (small objects' border tokens)
+        "target_prototypes": 1,       # spherical k-means prototypes of the target class
+        "other_prototypes": 8,        # ... of every other class (the background is multi-modal)
+        "kmeans_iters": 100,
+    },
     "execution": {
         "seed": 42,
         "device": "cuda",
@@ -395,6 +416,23 @@ def validate(cfg):
             or (vw["holdout_every"] > 0 and not 0 <= vw["holdout_offset"] < vw["holdout_every"]):
         raise ValueError("views: holdout must list image names; holdout_every an int >= 0 with "
                          "0 <= holdout_offset < holdout_every")
+    vp = cfg["visual_prompt"]
+    names = []
+    for c in vp["classes"]:
+        if not isinstance(c, dict) or set(c) != {"name", "values"} or not isinstance(c["name"], str) \
+                or not c["name"].strip() or not isinstance(c["values"], list) or not c["values"] \
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in c["values"]):
+            raise ValueError("visual_prompt.classes entries must be {{name: <str>, values: [<int>, ...]}}, got "
+                             "{!r}".format(c))
+        names.append(c["name"])
+    if not names or len(set(names)) != len(names) or vp["rest_label"] in names:
+        raise ValueError("visual_prompt.classes need distinct names (rest_label not among them)")
+    if vp["target"] not in names + ([vp["rest_label"]] if vp["rest_label"] else []):
+        raise ValueError("visual_prompt.target {!r} is not a class".format(vp["target"]))
+    if not 0.0 < vp["min_purity"] <= 1.0 or not 0.0 < vp["other_min_purity"] <= 1.0 or vp["target_prototypes"] < 1 or vp["other_prototypes"] < 1 \
+            or vp["kmeans_iters"] < 1 or any(isinstance(v, bool) or not isinstance(v, int) for v in vp["ignore_values"]):
+        raise ValueError("visual_prompt: min_purity in (0, 1], prototype counts and kmeans_iters >= 1, "
+                         "ignore_values integers")
     if cfg["features"]["compression"] == "pca" and cfg["features"]["compression_dim"] < 1:
         raise ValueError("features.compression_dim must be >= 1 for PCA")
     return cfg

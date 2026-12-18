@@ -1,11 +1,14 @@
 """Fruit3DGS++ (mask-free language-guided 3D reasoning) -- command-line entry point.
 
-Stages and the environment each runs in (see notes/fruit3dgspp_implementation_status.md):
+Stages and the environment each runs in (see docs/fruit3dgspp_implementation_status.md):
 
   inspect            legacy  record checkpoint, cameras, hashes
   extract            modern  dense DINOv3 (+ dino.txt) features -> <out>/features   (+ tiled local scales: features.scales)
   encode-text        modern  dino.txt text embeddings for a query -> <out>/text
   encode-classes     modern  verbatim dino.txt embeddings of the semantic-debugger prompt families -> <out>/text
+  encode-image-prompt any/modern  class prototypes from labelled prompt images (--prompt-image I --prompt-mask M)
+                             -> <out>/text + <out>/prompts/<id>; any env when every prompt image is a cached
+                             view, else modern (DINOv3). Replaces the text vectors: query / run --image-prompt <id>
   lift               legacy  exact full-contributor lift -> <out>/lifted
   observe            legacy  exact sparse patch contributions + per-view observations -> <out>/observations
   build-graph        legacy  query-independent surface graph + multi-view evidence -> <out>/graph
@@ -30,6 +33,10 @@ Examples:
   python run_fruit3dgspp.py query   --dataset D --geometry M --out R --prompt lemon \
       --negative-prompts leaf branch stem background
   python run_fruit3dgspp.py evaluate --dataset D --geometry M --out R --query-id ID --ground-truth GT
+  python run_fruit3dgspp.py encode-image-prompt --config configs/fruit3dgspp/visual_prompt.yaml --out R \
+      --prompt-image D/images/rgb_015.png --prompt-mask LABELS/rgb_015.png
+  python run_fruit3dgspp.py query --config configs/fruit3dgspp/visual_prompt.yaml --dataset D --geometry M \
+      --out R --image-prompt vp_<id>
 """
 
 import argparse
@@ -42,15 +49,16 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 sys.path.insert(0, ROOT)
 
 COMMANDS = ["inspect", "extract", "encode-text", "lift", "observe", "build-graph", "mine-pairs", "train-field", "partition", "optimize-features", "compress", "query", "instances",
-            "visualize", "evaluate", "run", "encode-classes", "semantic-debug"]
+            "visualize", "evaluate", "run", "encode-classes", "semantic-debug", "encode-image-prompt"]
 NEEDS = {"inspect": ("dataset", "geometry"), "extract": ("dataset",), "encode-text": ("prompt",),
          "lift": ("dataset", "geometry"), "observe": ("dataset", "geometry"), "build-graph": ("dataset", "geometry"),
          "mine-pairs": (), "train-field": (), "partition": (), "optimize-features": ("dataset", "geometry"), "compress": (),
-         "query": ("dataset", "geometry", "prompt", "negative_prompts"),
+         "query": ("dataset", "geometry"),          # + text labels or --image-prompt (checked in main)
          "instances": ("dataset", "geometry", "query_id"), "visualize": ("dataset", "geometry"),
          "evaluate": ("dataset", "geometry", "query_id", "ground_truth"),
-         "run": ("dataset", "geometry", "prompt", "negative_prompts"),
-         "encode-classes": (), "semantic-debug": ("dataset", "geometry")}
+         "run": ("dataset", "geometry"),
+         "encode-classes": (), "semantic-debug": ("dataset", "geometry"),
+         "encode-image-prompt": ("prompt_image", "prompt_mask")}
 # semantic-debug --field-id: which lifted field of the text-aligned space is debugged
 LIFTED_VARIANTS = ("direct", "optimized", "distilled")
 
@@ -67,6 +75,11 @@ def parse_args(argv=None):
     p.add_argument("--images", default="images", help="image folder inside --dataset")
     p.add_argument("--prompt", nargs="+", default=[], help="target label(s) (equivalent prompts)")
     p.add_argument("--negative-prompts", nargs="+", default=[], help="competing labels")
+    p.add_argument("--prompt-image", nargs="+", default=[], help="encode-image-prompt: prompt image(s)")
+    p.add_argument("--prompt-mask", nargs="+", default=[],
+                   help="encode-image-prompt: label image(s), one per prompt image (classes: visual_prompt.classes)")
+    p.add_argument("--image-prompt", help="query / run: use the prototypes of this image prompt id instead of "
+                   "text labels; encode-image-prompt: the id to assign (default: content hash)")
     p.add_argument("--query-id", help="query folder name under <out>/queries (default: derived from the prompts)")
     p.add_argument("--field-id", help="contrastive feature field (fields/contrastive/<id>) for partition / instances; "
                    "for semantic-debug the lifted field variant: direct | optimized | distilled")
@@ -101,6 +114,11 @@ def main(argv=None):
     missing = [n for n in NEEDS[args.command] if not getattr(args, n)]
     if missing:
         raise SystemExit("{} needs --{}".format(args.command, ", --".join(m.replace("_", "-") for m in missing)))
+    if args.command in ("query", "run"):
+        if args.image_prompt and (args.prompt or args.negative_prompts):
+            raise SystemExit("{}: give --image-prompt or --prompt/--negative-prompts, not both".format(args.command))
+        if not args.image_prompt and not (args.prompt and args.negative_prompts):
+            raise SystemExit("{} needs --prompt and --negative-prompts, or --image-prompt".format(args.command))
     for n in ("dataset", "geometry", "ground_truth"):
         if getattr(args, n) and not os.path.isdir(getattr(args, n)):
             raise SystemExit("--{} is not a folder: {}".format(n.replace("_", "-"), getattr(args, n)))
@@ -126,6 +144,8 @@ def main(argv=None):
     elif args.command == "semantic-debug":
         from fruit3dgspp.semantic_debugger import stage_semantic_debug
         res = stage_semantic_debug(args.dataset, args.geometry, args.out, cfg, args.debug_out)
+    elif args.command == "encode-image-prompt":
+        res = P.stage_encode_image_prompt(args.out, cfg, args.prompt_image, args.prompt_mask, args.image_prompt)
     elif args.command == "encode-text":
         res = P.stage_encode_text(args.out, cfg, args.prompt, args.negative_prompts)
     elif args.command == "lift":
@@ -146,7 +166,8 @@ def main(argv=None):
         src = "optimized" if cfg["query"]["field_variant"] == "optimized" else ""
         res = P.stage_compress(args.out, cfg, args.dims, source_variant=src)
     elif args.command == "query":
-        res = P.stage_query(args.dataset, args.geometry, args.out, cfg, args.prompt, args.negative_prompts, qid)
+        res = P.stage_query(args.dataset, args.geometry, args.out, cfg, args.prompt, args.negative_prompts, qid,
+                            image_prompt=args.image_prompt)
     elif args.command == "instances":
         res = P.stage_instances(args.dataset, args.geometry, args.out, cfg, qid, args.field_id)
     elif args.command == "visualize":
@@ -161,7 +182,8 @@ def main(argv=None):
             res = P.stage_compress(args.out, cfg, None,
                                    source_variant="optimized" if cfg["query"]["field_variant"] == "optimized" else "")
         if res["status"] == "DONE":
-            res = P.stage_query(args.dataset, args.geometry, args.out, cfg, args.prompt, args.negative_prompts, qid)
+            res = P.stage_query(args.dataset, args.geometry, args.out, cfg, args.prompt, args.negative_prompts, qid,
+                                image_prompt=args.image_prompt)
         if res["status"] == "DONE":
             qid = res["query_id"]
             res = P.stage_instances(args.dataset, args.geometry, args.out, cfg, qid, args.field_id)

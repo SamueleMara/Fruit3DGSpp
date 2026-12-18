@@ -1,6 +1,6 @@
 """Fruit3DGS++: mask-free, language-guided 3D semantic and instance reasoning.
 
-Opt-in extension of Fruit3DGS (see notes/fruit3dgspp_implementation_status.md).
+Opt-in extension of Fruit3DGS (see docs/fruit3dgspp_implementation_status.md).
 Dense foundation-model features are lifted onto a FROZEN full-scene Gaussian
 reconstruction, queried with text, refined on a 3D graph and grouped into
 instances. No 2D semantic or instance mask is read by any stage.

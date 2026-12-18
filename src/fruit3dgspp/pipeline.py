@@ -13,6 +13,8 @@ Environment per stage:
   inspect, lift, compress, optimize-features, query, instances,
   visualize, evaluate                         -> legacy Fruit3DGS env
   extract, encode-text                        -> modern env (DINOv3)
+  encode-image-prompt                         -> any env when every prompt image is a cached
+                                                 view, else modern env (DINOv3)
 """
 
 import os
@@ -251,6 +253,130 @@ def stage_encode_text(out, cfg, targets, competitors):
         except BlockedError as e:
             entry.update(status="BLOCKED", reason=str(e))
     record_stage(out, "encode_text", entry)
+    return entry
+
+
+def prompt_dir(out, prompt_id):
+    """<out>/prompts/<prompt_id> (labelled-image prompt record)."""
+    return os.path.join(out, "prompts", prompt_id)
+
+
+def load_image_prompt(out, prompt_id):
+    """Record (prompt.json) of an encode-image-prompt result; FileNotFoundError if absent."""
+    p = os.path.join(prompt_dir(out, prompt_id), "prompt.json")
+    if not os.path.exists(p):
+        raise FileNotFoundError("no image prompt {} (run encode-image-prompt first): {}".format(prompt_id, p))
+    return read_json(p)
+
+
+def stage_encode_image_prompt(out, cfg, images, masks, prompt_id=None):
+    """Class prototypes from labelled prompt images (fruit3dgspp.features.visual_prompt).
+
+    The label images are the declared input of this stage: they are read
+    (and recorded with their hashes) outside the strict mask audit, while the
+    prompt-image features are obtained inside it. Writes the prototypes with
+    the text-embedding contract (<out>/text) and <out>/prompts/<id>/
+    (prompt.json, token samples, a fit check on the prompt images themselves
+    and diagnostic panels).
+
+    Args:
+        images, masks: equally long lists of prompt image / label image paths.
+        prompt_id: id to use (default: hash of image bytes, label bytes and settings).
+    """
+    from PIL import Image
+    from fruit3dgspp import visualization as V
+    from fruit3dgspp.contracts import TextEmbeddings
+    from fruit3dgspp.features import visual_prompt as VP
+    from fruit3dgspp.features.encoders import VISUAL_SPACE_ID
+    from fruit3dgspp.features.extract import _load_rgb, prompt_image_features
+    from fruit3dgspp.io import sha256_file, write_text_embeddings
+    vp = cfg["visual_prompt"]
+    if not images or len(images) != len(masks):
+        raise ValueError("encode-image-prompt needs as many --prompt-mask as --prompt-image (>= 1)")
+    log = make_logger(out, "encode_image_prompt")
+    classes = {c["name"]: c["values"] for c in vp["classes"]}
+    settings = {k: vp[k] for k in ("classes", "rest_label", "ignore_values", "target", "min_purity",
+                                   "other_min_purity", "target_precedence", "target_prototypes", "other_prototypes",
+                                   "kmeans_iters")}
+    settings.update(seed=cfg["execution"]["seed"], preprocessing=None)
+    with _Stage(cfg) as entry:
+        # 1. labelled prompt images: the declared, recorded exception to the mask-free audit
+        with mask_access_audit(strict=False) as label_files:
+            label_maps = [VP.read_label_image(m, classes, vp["rest_label"], vp["ignore_values"]) for m in masks]
+            mask_sha = [sha256_file(m) for m in masks]
+        names = label_maps[0][1]
+        purity = [vp["min_purity"] if n == vp["target"] else vp["other_min_purity"] for n in names]
+        # 2. prompt-image features (strict audit: nothing else under a mask folder is opened)
+        enc = {}
+        with _audit(cfg) as hits:
+            feats = [prompt_image_features(p, out, cfg, enc) for p in images]
+        from fruit3dgspp.features.extract import preprocessing_record
+        settings["preprocessing"] = dict(preprocessing_record(cfg), scale=1)
+        pid = prompt_id or VP.make_prompt_id([f[1]["image_sha256"] for f in feats], mask_sha, settings)
+        samples = {n: [] for n in names}
+        per_image, tok_cls = [], []
+        for path, mpath, (lab, _), (fmap, src) in zip(images, masks, label_maps, feats):
+            D = fmap.features.shape[-1]
+            tok = np.asarray(fmap.features, np.float64).reshape(-1, D)
+            tok /= np.maximum(np.linalg.norm(tok, axis=1, keepdims=True), 1e-12)
+            cov, _ = VP.token_class_coverage(lab, len(names), fmap.grid)
+            cls = VP.assign_tokens(cov, fmap.valid.reshape(-1), purity,
+                                   names.index(vp["target"]) if vp["target_precedence"] else None)
+            tok_cls.append((tok, cls, cov, fmap, lab))
+            for k, n in enumerate(names):
+                samples[n].append(tok[cls == k])
+            per_image.append({"image": os.path.abspath(path), "label_image": os.path.abspath(mpath),
+                              "image_name": os.path.basename(path), "feature_source": src["source"],
+                              "image_sha256": src["image_sha256"],
+                              "label_pixels": {n: int((lab == k).sum()) for k, n in enumerate(names)},
+                              "ignored_pixels": int((lab < 0).sum()),
+                              "samples": {n: int((cls == k).sum()) for k, n in enumerate(names)}})
+        samples = {n: np.concatenate(v) if v else np.zeros((0, 1)) for n, v in samples.items()}
+        proto = VP.build_prototypes(samples, names, vp["target"], vp["target_prototypes"], vp["other_prototypes"],
+                                    cfg["execution"]["seed"], vp["kmeans_iters"], prefix=pid)
+        is_target = np.array([l in proto["targets"] for l in proto["labels"]])
+        # fit check on the prompt images themselves (their own labels: training data, NOT an evaluation)
+        pdir = prompt_dir(out, pid)
+        os.makedirs(pdir, exist_ok=True)
+        t_index = names.index(vp["target"])
+        colors = np.array([(255, 170, 0) if n == vp["target"] else (60, 110, 230) for n in names], np.uint8)
+        for rec, (tok, cls, cov, fmap, lab) in zip(per_image, tok_cls):
+            pred = VP.nearest_prototype_target(tok, proto["vectors"], is_target) & fmap.valid.reshape(-1)
+            ref = cov[:, t_index] > 0.5
+            tp, fp, fn = int((pred & ref).sum()), int((pred & ~ref).sum()), int((~pred & ref).sum())
+            rec["fit_on_prompt_tokens"] = {"note": "nearest-prototype target tokens vs the prompt's own majority "
+                                                   "labels: a fit check on training data, not an evaluation",
+                                           "iou": tp / max(tp + fp + fn, 1), "tp": tp, "fp": fp, "fn": fn}
+            rgb = _load_rgb(rec["image"])
+            stem = os.path.splitext(rec["image_name"])[0]
+            a = V.caption(V.token_label_panel(rgb, fmap.grid, cls, colors, outline=lab == t_index),
+                          "prompt samples: orange {} / blue other classes; magenta = label edge".format(vp["target"]))
+            b = V.caption(V.token_label_panel(rgb, fmap.grid, np.where(pred, 0, -1), colors[:1], outline=lab == t_index),
+                          "FIT on the prompt itself: nearest prototype is {}".format(vp["target"]))
+            Image.fromarray(np.concatenate([a, b], axis=1)[::2, ::2]).save(os.path.join(pdir, stem + "_prompt.png"))
+        np.savez(os.path.join(pdir, "prototypes.npz"), vectors=proto["vectors"], labels=np.array(proto["labels"]),
+                 is_target=is_target)
+        emb = TextEmbeddings(labels=proto["labels"], vectors=proto["vectors"], space_id=VISUAL_SPACE_ID,
+                             prompts={l: ["labelled image prompt {}".format(pid)] for l in proto["labels"]})
+        base = write_text_embeddings(out, emb, pid, {"prompt_source": VP.PROMPT_SOURCE, "prompt_id": pid,
+                                                     "targets": proto["targets"], "competitors": proto["competitors"]})
+        record = {"prompt_id": pid, "prompt_source": VP.PROMPT_SOURCE, "space_id": VISUAL_SPACE_ID, "scale": 1,
+                  "class_names": names, "target_class": vp["target"], "targets": proto["targets"],
+                  "competitors": proto["competitors"], "classes": proto["classes"], "settings": settings,
+                  "images": per_image, "label_image_sha256": mask_sha, "embeddings": base,
+                  "query_requirements": {"query.target_reduce": "max" if len(proto["targets"]) > 1 else "mean or max",
+                                         "features.scales": [1]}}
+        write_json(os.path.join(pdir, "prompt.json"), record)
+        log("[encode-image-prompt] {}: {} target / {} competitor prototypes from {} image(s); samples {}".format(
+            pid, len(proto["targets"]), len(proto["competitors"]), len(images),
+            {n: c["samples"] for n, c in proto["classes"].items()}))
+        entry.update(status="DONE", prompt_id=pid, targets=proto["targets"], competitors=proto["competitors"],
+                     classes=proto["classes"], prompt_images=[r["image"] for r in per_image],
+                     prompt_label_images=[r["label_image"] for r in per_image], label_image_sha256=mask_sha,
+                     feature_sources=[r["feature_source"] for r in per_image])
+    entry["prompt_label_files_opened"] = list(dict.fromkeys(label_files))   # decoded + hashed: list once
+    entry["mask_files_opened"] = list(hits)
+    record_stage(out, "encode_image_prompt/" + pid, entry)
     return entry
 
 
@@ -685,8 +811,33 @@ def _load_text(out, space_id, labels, verbatim=False, with_meta=False):
                        "dino.txt weights)".format(labels, space_id, root))
 
 
-def stage_query(dataset, geometry, out, cfg, targets, competitors, query_id=None):
-    """Raw 3D relevance + graph diffusion for one text query (legacy env)."""
+def resolve_image_prompt(out, cfg, prompt_id):
+    """(targets, competitors, space id, prompt record) of an image prompt, checked against cfg.
+
+    Image prototypes are global-scale DINOv3 vectors; several target
+    prototypes need query.target_reduce "max" (nearest prototype). Anything
+    else fails explicitly instead of silently changing the decision rule.
+    """
+    rec = load_image_prompt(out, prompt_id)
+    if cfg["query"]["score_mode"] != "margin_sigmoid":
+        raise ValueError("image prompts need query.score_mode margin_sigmoid")
+    if list(cfg["features"]["scales"]) != [1]:
+        raise ValueError("image prompts are global-scale prototypes: set features.scales=[1] (got {})".format(
+            cfg["features"]["scales"]))
+    if len(rec["targets"]) > 1 and cfg["query"]["target_reduce"] != "max":
+        raise ValueError("image prompt {} has {} target prototypes: set query.target_reduce=max".format(
+            prompt_id, len(rec["targets"])))
+    return rec["targets"], rec["competitors"], rec["space_id"], rec
+
+
+def stage_query(dataset, geometry, out, cfg, targets, competitors, query_id=None, image_prompt=None):
+    """Raw 3D relevance + graph diffusion for one query (legacy env).
+
+    The query vectors are dino.txt text embeddings (targets / competitors are
+    labels) or, with image_prompt=<prompt id>, the prototypes of a labelled
+    image prompt (targets / competitors then come from its record and must
+    not be given).
+    """
     from fruit3dgspp.features.encoders import VISUAL_SPACE_ID, language_space_id
     from fruit3dgspp.features.field_access import load_field_view, variant_name
     from fruit3dgspp.features.encoders import scale_space_id
@@ -697,12 +848,19 @@ def stage_query(dataset, geometry, out, cfg, targets, competitors, query_id=None
     from fruit3dgspp.reasoning.semantic import diffuse, support_confidence
     from fruit3dgspp.reconstruction import scene_geometry_arrays
 
-    qid = query_id or default_query_id(targets, competitors)
+    prompt_rec = None
+    lang_space = language_space_id(cfg["features"]["language_patch_source"])
+    if image_prompt:
+        if targets or competitors:
+            raise ValueError("give either text labels or an image prompt, not both")
+        targets, competitors, lang_space, prompt_rec = resolve_image_prompt(out, cfg, image_prompt)
+    qid = query_id or (image_prompt if image_prompt else default_query_id(targets, competitors))
     qdir = os.path.join(out, "queries", qid)
     log = make_logger(out, "query__" + qid)
-    lang_space = language_space_id(cfg["features"]["language_patch_source"])
     with _Stage(cfg) as entry:
         entry["query_id"] = qid
+        if prompt_rec is not None:
+            entry["image_prompt"] = image_prompt
         try:
             text = _load_text(out, lang_space, list(targets) + list(competitors))
         except BlockedError as e:
@@ -750,9 +908,14 @@ def stage_query(dataset, geometry, out, cfg, targets, competitors, query_id=None
             "raw_fg_fraction_valid": float(np.nanmean(scores["p_target"] >= sc["foreground_threshold"])),
             "refined_fg_fraction_known": float(np.nanmean(refined[np.isfinite(refined)] >= sc["foreground_threshold"]))
             if np.isfinite(refined).any() else None})
+        prompt_info = {"prompt_source": "text"}
+        if prompt_rec is not None:
+            prompt_info = {"prompt_source": prompt_rec["prompt_source"], "prompt_id": image_prompt,
+                           "prompt_images": [r["image_name"] for r in prompt_rec["images"]],
+                           "prompt_samples": {n: c["samples"] for n, c in prompt_rec["classes"].items()}}
         write_json(os.path.join(qdir, "query.json"), dict(info, query_id=qid, prompts=text.prompts,
                                                            field_variant=variant_name(cfg), affinity=affinity,
-                                                           geometry_hash=g_hash, camera_hash=c_hash))
+                                                           geometry_hash=g_hash, camera_hash=c_hash, **prompt_info))
         log("[query] {}: {} ({} foreground seeds)".format(qid, info["status"], info["counts"]["foreground_seeds"]))
         entry.update(status="DONE" if info["status"] == "OK" else info["status"], info=info, solver=sdiag,
                      mask_files_opened=list(hits))
@@ -859,7 +1022,9 @@ def stage_instances(dataset, geometry, out, cfg, query_id, field_id=None):
             res.info["normal_orientation"] = inp["normal_orientation"]
             res.info["instance_features"] = {"joint_features": cfg["instances"]["joint_features"],
                                              "field_id": field_id}
-            lang = load_field_view(out, language_space_id(cfg["features"]["language_patch_source"]), g_hash, c_hash, cfg)
+            # support / views of the field the query read (its global scale; text or image-prompt space)
+            qspace = q["scales"][0] if q.get("scales") else language_space_id(cfg["features"]["language_patch_source"])
+            lang = load_field_view(out, qspace, g_hash, c_hash, cfg)
             ply, _ = checkpoint_ply_path(geometry, cfg["geometry"]["iteration"])
             p_full, p_inst = write_labeled_plys(ply, qdir, raw["p_target"], refined, state, labels, res.provenance)
             metric = bool(cfg["geometry"]["metric_validated"])
@@ -1052,8 +1217,12 @@ def stage_evaluate(dataset, geometry, out, cfg, query_id, gt_dir, tolerances=(0.
             _, held, _ = _view_split(scene, cfg)
             pipe = default_pipe()
             per_view = []
-            # "lifted": cameras the feature stages used; "heldout": excluded from all of them
+            # "lifted": cameras the feature stages used; "heldout": excluded from all of them;
+            # "prompt": a view whose labels were the query's image prompt (scored, never aggregated)
+            prompt_views = set(q.get("prompt_images", []))
             for split_name, cam in [("lifted", c) for c in cams] + [("heldout", c) for c in held]:
+                if cam.image_name in prompt_views:
+                    split_name = "prompt"
                 stem = os.path.splitext(cam.image_name)[0]
                 H, W = int(cam.image_height), int(cam.image_width)
                 rec = {"image_name": cam.image_name, "split": split_name}
@@ -1077,12 +1246,13 @@ def stage_evaluate(dataset, geometry, out, cfg, query_id, gt_dir, tolerances=(0.
                     rec["instances_2d"] = E.instance_metrics(pi.reshape(-1), gi.reshape(-1))
                 if len(rec) > 1:
                     per_view.append(rec)
-            metrics["2d"] = {"aggregate": E.pool_view_metrics(per_view),
+            metrics["2d"] = {"aggregate": E.pool_view_metrics([r for r in per_view if r["split"] != "prompt"]),
                              "aggregate_by_split": {s: E.pool_view_metrics([r for r in per_view if r["split"] == s])
-                                                    for s in ("lifted", "heldout")},
+                                                    for s in ("lifted", "heldout", "prompt")},
                              "views": per_view,
                              "note": "visible-mask metrics in the annotated views (NOT 3D IoU); 'lifted' views "
-                                     "were used by the feature stages, 'heldout' views by none of them"}
+                                     "were used by the feature stages, 'heldout' views by none of them, 'prompt' "
+                                     "views supplied the image prompt's labels and are excluded from 'aggregate'"}
             _check_unchanged(cfg, gaussians, cams, g_hash, c_hash)
         else:
             metrics["2d"] = {"status": "MISSING", "reason": "no semantic/ or instance/ 2D annotations"}

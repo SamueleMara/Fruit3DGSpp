@@ -102,7 +102,8 @@ def fuse_scale_cosines(cos_list):
 def margin_scores(cos, valid, n_views, target_idx, competitor_idx, cfg_query):
     """Spec M5 scores from (fused) cosines.
 
-        s+_i = mean over the target descriptions of cos(f_i, t)   (equivalent prompts)
+        s+_i = mean over the target descriptions of cos(f_i, t)   (equivalent prompts;
+               query.target_reduce "max": max over target prototypes, e.g. image prompts)
         s-_i = max over the competing categories of cos(f_i, t)
         m_i  = s+_i - s-_i ,   P_i = sigmoid(m_i / margin_temperature)
     Seeds: m >= positive_margin -> foreground, m <= negative_margin ->
@@ -117,7 +118,8 @@ def margin_scores(cos, valid, n_views, target_idx, competitor_idx, cfg_query):
     N = len(valid)
     ok = valid & np.all(np.isfinite(cos[:, list(target_idx)]), 1)
     s_plus = np.full(N, np.nan)
-    s_plus[ok] = cos[ok][:, list(target_idx)].mean(1)
+    tc = cos[ok][:, list(target_idx)]
+    s_plus[ok] = tc.max(1) if q.get("target_reduce", "mean") == "max" else tc.mean(1)
     state = np.full(N, UNKNOWN, dtype=np.int8)
     state[ok] = AMBIGUOUS
     if len(competitor_idx) == 0:
@@ -167,7 +169,7 @@ def query_fields(fields, text, targets, competitors, cfg):
     st = scores["state"]
     info = {"targets": list(targets), "competitors": list(competitors), "mode": scores["mode"],
             "scales": [f.space_id for f in fields], "fusion": "mean_valid_scales",
-            "margin_temperature": cfg["query"]["margin_temperature"],
+            "margin_temperature": cfg["query"]["margin_temperature"], "target_reduce": cfg["query"]["target_reduce"],
             "positive_margin": cfg["query"]["positive_margin"], "negative_margin": cfg["query"]["negative_margin"],
             "counts": {"unknown": int((st == UNKNOWN).sum()), "ambiguous": int((st == AMBIGUOUS).sum()),
                        "foreground_seeds": int((st == FOREGROUND_SEED).sum()),

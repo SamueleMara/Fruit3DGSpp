@@ -10,6 +10,8 @@ extraction environment; numpy .npy + JSON only):
   <run>/lifted/<space_id>[.<variant>].npz      GaussianFeatureField arrays
   <run>/lifted/<space_id>[.<variant>].json     its metadata (hashes, config)
         variant: "" direct lift, "optimized" Stage D, "[...]pca<d>" compressed
+  <run>/text/<space_id>__<name>.npz (+ .json)  query embeddings: dino.txt text
+        vectors (encode-text) or labelled-image prototypes (encode-image-prompt)
 """
 
 import builtins
@@ -92,6 +94,32 @@ def _json_default(o):
     if isinstance(o, np.ndarray):
         return o.tolist()
     raise TypeError("not JSON serialisable: {}".format(type(o)))
+
+
+# ---------------------------------------------------------------- query embeddings
+
+def write_text_embeddings(run_dir, emb, name, extra=None):
+    """Store query embeddings: <run>/text/<safe space>__<name>.npz (+ .json).
+
+    The contract read by pipeline._load_text: labels, [C, D] unit vectors
+    (float32) and the feature space id; text vectors (encode-text) and
+    image prototypes (encode-image-prompt) share it.
+
+    Args:
+        emb: TextEmbeddings.
+        name: file name part (callers make it unique for their label set).
+        extra: further JSON metadata (provenance).
+
+    Returns:
+        the path without extension.
+    """
+    base = os.path.join(run_dir, "text", safe_space_dir(emb.space_id) + "__" + name)
+    os.makedirs(os.path.dirname(base), exist_ok=True)
+    np.savez(base + ".npz", vectors=np.asarray(emb.vectors, dtype=np.float32))
+    meta = {"labels": list(emb.labels), "space_id": emb.space_id, "prompts": emb.prompts}
+    meta.update(extra or {})
+    write_json(base + ".json", meta)
+    return base
 
 
 # ---------------------------------------------------------------- feature cache

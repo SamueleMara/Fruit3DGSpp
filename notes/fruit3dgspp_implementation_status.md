@@ -429,3 +429,121 @@ Spec: `Fruit3DGSpp_3Class_Semantic_Debugger_Spec.md`.
 ### Not run yet
 - The real run was not executed: the user runs experiments.
 - Disk estimate for `output/lemons_rgbonly` (321,426 Gaussians, 14 views): features 0.10 GB + lifted field 1.32 GB + outputs about 0.4 GB.
+
+## Follow-up 2026-12-18 (e): labelled-image prompt (parallel pipeline to the text prompt)
+
+Request: let a labelled image replace the text prompt of the 3D segmentation, keep the rest of the
+pipeline unchanged, and test it on the lemons until it works generally.
+
+### What was implemented
+- **`encode-image-prompt`** (`src/fruit3dgspp/features/visual_prompt.py`, `pipeline.stage_encode_image_prompt`):
+  - label image (single channel; `visual_prompt.classes` maps pixel values to classes, `rest_label` names
+    every other pixel, `ignore_values` are never used);
+  - per-token class coverage with the production pixel -> token association (`pixel_token_index`);
+  - a token is a sample of a class when that class is its strict majority and covers at least
+    `min_purity` (target) / `other_min_purity` (other classes) of its footprint;
+  - per class, spherical k-means prototypes (`target_prototypes`, `other_prototypes`; seeded k-means++);
+  - written with the text-embedding contract (`io.write_text_embeddings`, shared with `encode-text`), labels
+    prefixed with the prompt id, plus `<out>/prompts/<id>/` (prompt.json with hashes and sample counts, a fit
+    check on the prompt's own tokens labelled as training data, diagnostic panels).
+  - Prompt-image features come from the run's cache when the same image bytes and preprocessing were
+    encoded (registered view), otherwise from the production DINOv3 extractor (modern env).
+- **Mask audit:** the label images are the declared input of this stage. They are read outside the strict
+  audit and recorded (`prompt_label_files_opened` + sha256). The prompt-image features, query, instances
+  and every other stage stay under the strict audit (0 mask files).
+- **`query --image-prompt <id>`:** targets / competitors / space come from the prompt record. It needs
+  `score_mode margin_sigmoid`, `features.scales [1]` and, with several target prototypes,
+  `query.target_reduce max` (new key; default `mean` keeps the text behaviour). Anything else fails explicitly.
+  `query.json` records `prompt_source`, `prompt_id` and `prompt_images`.
+- **`evaluate`:** a view whose labels were the prompt is scored in split `prompt` and excluded from `aggregate`.
+- `instances` reads support / views from the space the query used (was: the language space id).
+- Config `configs/fruit3dgspp/visual_prompt.yaml` (E1_argmax settings: global direct lift, margin 0,
+  no diffusion, connected components); launcher `experiments/fruit3dgspp/run_visual_prompt.sh`;
+  report `tools/summarize_prompt_runs.py` (pooled metrics over fixed view subsets).
+- Tests: `tests/fruit3dgspp/test_visual_prompt.py` (synthetic fixtures, incl. the stage chain with the strict
+  audit and the prompt split in evaluate).
+
+### Protocol (fixed before any test result)
+- Geometry `output/lemons_rgbonly` (clean RGB-only), the global DINOv3 lift of the semantic-debugger run
+  (same lift settings as E1), copied to the external SSD run folder
+  `/media/samuelemara/Extreme SSD/Fruit3DGSpp_results/lemons/visual_prompt_clean` (local disk: 1.9 GB free).
+- Reference: Grounded SAM 2 masks (`reference_gsam2`, read from the trash, read-only). UNVERIFIED: every
+  number is agreement with it, not accuracy. The prompt labels are the dataset's `masks/` (the same
+  Grounded SAM 2 source).
+- Baseline: the E1 text query (lemon | leaf, branch, stem, background) re-run on the same field and settings.
+- Prompt images: the 10 views COLMAP did not register (rgb_007, rgb_015-023) are disjoint from the
+  reconstruction and from all 14 evaluation views.
+  - Development: prompts rgb_015 and rgb_018; decisions use the even positions of the sorted evaluation
+    views only (rgb_000, 002, 004, 006, 009, 011, 013).
+  - Test: the other 8 unregistered prompts on all 14 views (odd positions reported separately), and
+    leave-one-out prompts from each registered view (that view excluded from the pooled metrics).
+- Decision rule fixed: nearest prototype (margin >= 0); no threshold is tuned on any reference.
+
+### Development results (prompts rgb_015 / rgb_018, even views only; text baseline IoU 0.762, instance F1 0.694)
+| variant | settings changed from v0 | IoU 015 / 018 | instance F1 015 / 018 |
+|---|---|---|---|
+| v0 | target 1, other 8 prototypes, purity 0.5 / 0.5 | 0.684 / 0.728 | 0.750 / 0.850 |
+| v1 | other_prototypes 1 | **0.048 / 0.049** (background forced into one mean: fails) | 0 / 0 |
+| v2 | other_prototypes 16 | 0.692 / 0.734 | 0.750 / 0.850 |
+| v3 | target_prototypes 3 | 0.709 / 0.725 | 0.829 / 0.850 |
+| v4 | other_min_purity 1.0 | 0.696 / 0.736 | 0.750 / 0.850 |
+| v5 | min_purity 0.25 | identical to v0 (with two classes the strict majority already needs > 0.5) | |
+| v6 | v2 + v3 + v4 | 0.723 / 0.738 | 0.829 / 0.850 |
+| v7 | v6 + target_precedence, min_purity 0.25 | 0.721 / 0.786 (recall 0.91 / 0.87, precision 0.78 / 0.89) | 0.773 / 0.850 |
+
+v6 and v7 disagree between IoU and instance F1, and no single selection metric had been written down
+before development, so BOTH are frozen as test candidates (no choice after seeing test results).
+
+### "Works generally" criterion (written before any test run)
+Per frozen variant, over the test prompts (8 unregistered single-image prompts on all 14 views; 14
+leave-one-out registered prompts on the other 13 views), each compared with the text baseline pooled over
+exactly the same views:
+1. every prompt yields a supported target (query status OK);
+2. median IoU difference (prompt - text) >= -0.05;
+3. worst IoU difference >= -0.15;
+4. median instance-F1 difference >= 0.
+
+### Test results (frozen v6 / v7; text baseline pooled over exactly the same views)
+Reports: `<run>/reports/test_v6.md|json`, `test_v7.md|json` (tools/summarize_prompt_runs.py --baseline text_E1).
+All 44 test queries returned a supported target. Text baseline on all 14 views: IoU 0.761, instance F1 0.707.
+
+| variant | prompts | IoU median [min, max] | dIoU median / worst | d instance-F1 median / worst |
+|---|---|---|---|---|
+| v6 | 8 unregistered | 0.724 [0.680, 0.767] | -0.037 / -0.081 | +0.155 / +0.022 |
+| v6 | 14 leave-one-out | 0.746 [0.616, 0.787] | -0.012 / -0.151 | +0.101 / -0.275 |
+| v6 | all 22 | 0.742 [0.616, 0.787] | -0.022 / **-0.151** | +0.129 / -0.275 |
+| v7 | all 22 | 0.715 [0.433, 0.780] | -0.045 / -0.334 | -0.021 / -0.303 |
+
+Criterion verdict:
+- **v6: NOT met, narrowly.** Conditions 1, 2 and 4 hold; condition 3 (worst dIoU >= -0.15) fails by 0.001
+  (leave-one-out prompt rgb_001: -0.151; rgb_003: -0.096). On the 8 unregistered prompts alone every
+  condition holds.
+- **v7: NOT met** (worst -0.334; median instance-F1 difference -0.021): its recall gain brings too many false
+  positives on most leave-one-out prompts.
+- Pattern: image prompts give higher instance F1 than text on most prompts (fewer over-segmented / spurious
+  instances: e.g. 21 vs 30-31 predicted 2D instances for 19 reference), with semantic IoU slightly below text.
+- Failure mode (rgb_001, rgb_003; prompt panels): lemons of about 2 x 2 tokens, so the fruit samples carry leaf
+  context; the fit on the prompt itself already marks leaves next to the lemons as fruit, and with
+  other_min_purity 1.0 no background prototype represents "leaf next to a lemon". The 16 px token
+  resolution limit found in the text analysis, not a code fault.
+
+### Exploratory arms run AFTER the test (not held-out evidence)
+- **v8 = v6 with other_min_purity 0.5** (mixed lemon-border tokens may be background samples; tests the
+  failure-mode explanation). On the 22 test prompts: IoU median 0.751 [min 0.630], dIoU median -0.010,
+  worst -0.136; d instance-F1 median +0.154, worst -0.261. rgb_003 goes -0.096 -> +0.020; rgb_001 stays the worst
+  (-0.136). It would satisfy the criterion, but it was chosen after seeing test results, so this is NOT a held-out
+  pass. On the development prompts v8 is slightly below v6 (0.716 / 0.732 vs 0.723 / 0.738): the two development
+  prompts (large lemons) could not reveal the small-lemon failure mode.
+- **Two-image prompt rgb_015 + rgb_018 (v6 settings):** IoU 0.736 (between the single prompts 0.722 / 0.737),
+  instance F1 0.764 (below 0.829 / 0.850). Pooling two labelled images did not help here.
+- `configs/fruit3dgspp/visual_prompt.yaml` carries the held-out-tested design v6; v8 is one override away
+  (`--set visual_prompt.other_min_purity=0.5`).
+
+### Limitations
+- One scene, one geometry (clean RGB-only); the mask-trained replay field is in the trash and was not used.
+- The reference and the prompt labels are both Grounded SAM 2 predictions (unverified): agreement, not accuracy;
+  a prompt labelled by the same model as the reference may favour the image prompt.
+- 2D visible-mask metrics on the 14 registered views only; no 3D ground truth.
+- Leave-one-out prompts share the scene and the lifted Gaussians with the evaluation views (only the prompt view
+  itself is excluded); the 10 unregistered prompts are the stronger test.
+- Image prototypes are global-scale only (features.scales [1]); multi-scale prompts are not implemented.

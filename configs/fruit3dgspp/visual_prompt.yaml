@@ -1,0 +1,82 @@
+# Fruit3DGS++ labelled-image prompt: the text query of arm E1 with its text vectors replaced by
+# prototypes pooled from an annotated prompt image (fruit3dgspp.features.visual_prompt).
+# Everything else is E1_argmax unchanged: global-scale direct lift, margin decision at 0
+# (nearest prototype), no diffusion, spatial connected components.
+# Every key is documented in src/fruit3dgspp/config.py (DEFAULTS); unknown keys fail.
+#
+# Stages (environments as in run_fruit3dgspp.py):
+#   extract              modern  dense DINOv3 features of the registered views (global scale)
+#   lift                 legacy  exact full-contributor lift
+#   encode-image-prompt  any / modern  prototypes from --prompt-image / --prompt-mask
+#                                (modern env when a prompt image is not a cached registered view)
+#   query                legacy  --image-prompt <id>
+#   instances, evaluate  legacy  unchanged
+# experiments/fruit3dgspp/run_visual_prompt.sh runs the protocol of the lemon study.
+pipeline: mask_free
+geometry:
+  iteration: -1
+  resolution: -1
+  allow_nonmetric: true
+  metric_validated: false
+  depth_manifest: ""
+features:
+  visual_backend: dinov3
+  language_backend: dino_txt
+  # local files only (same weights and provenance as contrastive_field.yaml)
+  dinov3_repo: /home/samuelemara/loopmap/submodules/dinov3
+  visual_weights: /home/samuelemara/ForceArtGS/checkpoints/dinov3/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth
+  language_weights: /home/samuelemara/.cache/torch/hub/checkpoints/dinov3_vitl16_dinotxt_vision_head_and_text_encoder-a442d8f5.pth
+  bpe_vocab: /home/samuelemara/.cache/fruit3dgspp/dinov3/bpe_simple_vocab_16e6.txt.gz
+  # backbone patch tokens = the raw DINOv3 visual space that the official dino.txt
+  # segmentation notebook compares with text (see contrastive_field.yaml for the evidence);
+  # the lifted visual field is therefore the debugged text-aligned field.
+  language_patch_source: backbone
+  long_side: 0
+  fit: stretch
+  scales: [1]                # global scale only: image prototypes are global-scale vectors
+  cache_dtype: float16
+  compression: none
+lifting:
+  contributor_mode: full     # exact full-contributor lift (no top-K)
+  aggregation: pixel_weighted
+  feature_grid_mode: patch_area
+  channel_chunk: 64
+  min_view_support: 0.05
+  min_support: 0.5
+  min_views: 1
+  robust: none
+  optimize: false
+query:
+  field_variant: direct
+  score_mode: margin_sigmoid # s+ - s-, P = sigmoid(m / margin_temperature)
+  margin_temperature: 0.1
+  positive_margin: 0.0       # E1_argmax: the target must beat every competitor (no tuned margin)
+  negative_margin: -0.10
+  min_seed_views: 2
+  target_reduce: max         # nearest prototype (several prototypes per class)
+semantic:
+  diffusion: false           # E1: raw margins
+  foreground_threshold: 0.5  # P >= 0.5 <=> m >= 0: same rule as positive_margin 0
+instances:
+  method: connected_components
+  min_cluster_size: 30
+visual_prompt:
+  classes:                   # label-image pixel values (dataset masks: 0/255, reference PNGs: 0/1)
+    - {name: fruit, values: [1, 255]}
+  rest_label: background     # every other pixel is a background sample
+  ignore_values: []
+  target: fruit
+  # Design v6: frozen after development (prompts rgb_015 / rgb_018) and evaluated on 22 held-out
+  # prompts (notes/fruit3dgspp_implementation_status.md, follow-up (e)). Exploratory alternative
+  # chosen AFTER the test (not held-out validated): other_min_purity 0.5 ("v8").
+  min_purity: 0.5            # majority rule: a token samples the class covering most (>= half) of it
+  other_min_purity: 1.0      # background samples: tokens without any fruit pixel
+  target_precedence: false
+  target_prototypes: 3
+  other_prototypes: 16       # the background is multi-modal (one prototype fails: IoU 0.05 in development)
+  kmeans_iters: 100
+execution:
+  seed: 42
+  fail_on_camera_change: true
+  fail_on_geometry_change: true
+  require_no_mask_access: true
