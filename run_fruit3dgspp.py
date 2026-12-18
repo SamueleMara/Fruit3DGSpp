@@ -31,10 +31,18 @@ Stages and the environment each runs in (see notes/fruit3dgspp_implementation_st
                              -> <out>/semantics/<id> (needs encode-classes --class-set semantic_field)
   object-extract     legacy  boundary graph + segmentation backend (object_segmentation.backend) + per-fruit
                              Gaussian subsets, observed / inferred geometry -> <out>/objects/<id> (--semantic-id)
+  propose-regions    SAM     class-agnostic SAM1 region proposals of the feature views of --semantic-id (MCM
+                             integration; any env with torch + torchvision + segment_anything, e.g. via
+                             mcm.sam_repo) -> <out>/regions/<id>; then object-extract --backend mcm
+                             --region-id <id> (proposal-assisted, annotation-free; not mask-free)
   evaluate-3d        any     3D metrics of an extraction against an independent 3D reference (--reference-3d),
                              otherwise NOT_EVALUATED -> <out>/objects/<id>/metrics_3d.json
   run                legacy  lift -> [optimize] -> [compress] -> query -> instances -> visualize
                              (features and text embeddings must exist; optional stages only when enabled)
+
+Artifact ids: --semantic-id / --region-id / --object-id accept `latest` wherever they name an EXISTING
+artifact (the newest finished one in --out; regions: covering the field's feature views; evaluate-3d objects:
+of --semantic-id / --backend when given). The chosen id is printed to stderr.
 
 Examples:
   python run_fruit3dgspp.py extract --config configs/fruit3dgspp/default.yaml --dataset D --out R
@@ -55,7 +63,11 @@ Examples:
       --reference-label LABELS/rgb_015.png --reference-source "human annotation (who, when)"
   python run_fruit3dgspp.py object-extract --config configs/fruit3dgspp/object_extraction.yaml --dataset D \
       --geometry M --out R --semantic-id sem_<id>
-  python run_fruit3dgspp.py evaluate-3d --out R --object-id obj_<id> [--reference-3d GT3D]
+  python run_fruit3dgspp.py propose-regions --config configs/fruit3dgspp/mcm.yaml --dataset D --out R \
+      --semantic-id latest --resume
+  python run_fruit3dgspp.py object-extract --config configs/fruit3dgspp/mcm.yaml --dataset D --geometry M \
+      --out R --semantic-id latest --region-id latest [--backend joint]
+  python run_fruit3dgspp.py evaluate-3d --out R --object-id latest [--reference-3d GT3D]
 """
 
 import argparse
@@ -69,7 +81,7 @@ sys.path.insert(0, ROOT)
 
 COMMANDS = ["inspect", "extract", "encode-text", "lift", "observe", "build-graph", "mine-pairs", "train-field", "partition", "optimize-features", "compress", "query", "instances",
             "visualize", "evaluate", "run", "encode-classes", "semantic-debug", "encode-image-prompt",
-            "semantic-fit", "object-extract", "evaluate-3d"]
+            "semantic-fit", "object-extract", "evaluate-3d", "propose-regions"]
 NEEDS = {"inspect": ("dataset", "geometry"), "extract": ("dataset",), "encode-text": ("prompt",),
          "lift": ("dataset", "geometry"), "observe": ("dataset", "geometry"), "build-graph": ("dataset", "geometry"),
          "mine-pairs": (), "train-field": (), "partition": (), "optimize-features": ("dataset", "geometry"), "compress": (),
@@ -80,7 +92,7 @@ NEEDS = {"inspect": ("dataset", "geometry"), "extract": ("dataset",), "encode-te
          "encode-classes": (), "semantic-debug": ("dataset", "geometry"),
          "encode-image-prompt": ("prompt_image", "prompt_mask"),
          "semantic-fit": ("dataset", "geometry", "mode"), "object-extract": ("dataset", "geometry", "semantic_id"),
-         "evaluate-3d": ("object_id",)}
+         "evaluate-3d": ("object_id",), "propose-regions": ("dataset", "semantic_id")}
 # semantic-debug --field-id: which lifted field of the text-aligned space is debugged
 LIFTED_VARIANTS = ("direct", "optimized", "distilled")
 
@@ -119,14 +131,20 @@ def parse_args(argv=None):
     p.add_argument("--reference-source", help="semantic-fit one-shot: who / what produced the labels (recorded)")
     p.add_argument("--reference-verified", action="store_true", help="semantic-fit: the labels are checked human "
                    "annotations (default: unverified)")
-    p.add_argument("--semantic-id", help="semantic-fit: id to assign; object-extract: the semantic field to use")
-    p.add_argument("--object-id", help="object-extract: id to assign; evaluate-3d: the extraction to evaluate")
+    p.add_argument("--semantic-id", help="semantic-fit: id to assign; object-extract / propose-regions: the semantic "
+                   "field to use (id or `latest`); evaluate-3d: restricts --object-id latest to this field")
+    p.add_argument("--region-id", help="object-extract (backend mcm): propose-regions cache to use (id or `latest`, "
+                   "sets mcm.region_id)")
+    p.add_argument("--backend", help="object-extract: segmentation backend (sets object_segmentation.backend: "
+                   "legacy_cc | boundary_cc | graph_cut | joint | mcm); evaluate-3d: restricts --object-id latest")
+    p.add_argument("--object-id", help="object-extract: id to assign; evaluate-3d: the extraction (id or `latest`)")
     p.add_argument("--reference-3d", help="evaluate-3d: independent 3D reference folder (evaluation.load_gt layout)")
     p.add_argument("--views", type=int, default=4, help="cameras rendered by visualize")
     p.add_argument("--partition", help="visualize: also draw <out>/partitions/<name> (e.g. direct or a field id)")
     p.add_argument("--device", help="override features.device and execution.device")
     p.add_argument("--seed", type=int, help="override execution.seed")
-    p.add_argument("--resume", action="store_true", help="skip extraction / lifting that is already up to date")
+    p.add_argument("--resume", action="store_true",
+                   help="skip extraction / lifting / region proposals already up to date")
     p.add_argument("--dry-run", action="store_true", help="validate configuration, paths and estimate sizes only")
     return p.parse_args(argv)
 
@@ -157,6 +175,38 @@ def semantic_fit_overrides(args, overrides):
     return overrides
 
 
+def resolve_ids(args):
+    """Resolve `latest` artifact ids in place (fruit3dgspp.run_ids) and map --backend / --region-id to overrides.
+
+    Only flags that name an EXISTING artifact accept `latest`; ids to assign (semantic-fit --semantic-id,
+    object-extract --object-id) do not. Returns the config overrides to append (applied after --set).
+    """
+    from fruit3dgspp import run_ids
+    cmd, extra = args.command, []
+    if args.region_id and cmd != "object-extract":
+        raise SystemExit("--region-id is an object-extract option")
+    if args.backend and cmd not in ("object-extract", "evaluate-3d"):
+        raise SystemExit("--backend is an object-extract / evaluate-3d option")
+    if run_ids.LATEST in (args.semantic_id if cmd == "semantic-fit" else None,
+                         args.object_id if cmd == "object-extract" else None):
+        raise SystemExit("{}: `latest` names an existing artifact, not an id to assign".format(cmd))
+    try:
+        if args.semantic_id and cmd in ("propose-regions", "object-extract", "evaluate-3d"):
+            args.semantic_id = run_ids.resolve(args.out, "semantics", args.semantic_id, flag="--semantic-id")
+        if args.region_id:
+            args.region_id = run_ids.resolve(args.out, "regions", args.region_id, semantic_id=args.semantic_id,
+                                             flag="--region-id")
+            extra.append("mcm.region_id={}".format(args.region_id))
+        if args.object_id and cmd == "evaluate-3d":
+            args.object_id = run_ids.resolve(args.out, "objects", args.object_id, semantic_id=args.semantic_id,
+                                             backend=args.backend, flag="--object-id")
+    except ValueError as e:
+        raise SystemExit(str(e))
+    if args.backend and cmd == "object-extract":
+        extra.append("object_segmentation.backend={}".format(args.backend))
+    return extra
+
+
 def main(argv=None):
     args = parse_args(argv)
     from fruit3dgspp.config import load_config
@@ -175,7 +225,11 @@ def main(argv=None):
         overrides.append("semantic_field.fruit_type={}".format(args.fruit_type))
     if args.command == "semantic-fit":
         overrides = semantic_fit_overrides(args, overrides)
+    overrides += resolve_ids(args)
     cfg = load_config(args.config, overrides)
+    if args.region_id and cfg["object_segmentation"]["backend"] != "mcm":
+        raise SystemExit("--region-id is used only by object-extract with backend mcm (config backend: {})".format(
+            cfg["object_segmentation"]["backend"]))
 
     missing = [n for n in NEEDS[args.command] if not getattr(args, n)]
     if missing:
@@ -213,6 +267,9 @@ def main(argv=None):
     elif args.command == "object-extract":
         from fruit3dgspp.object_extraction import stage_object_extract
         res = stage_object_extract(args.dataset, args.geometry, args.out, cfg, args.semantic_id, args.object_id)
+    elif args.command == "propose-regions":
+        from fruit3dgspp.features.mcm_regions import stage_propose_regions
+        res = stage_propose_regions(args.dataset, args.out, cfg, args.semantic_id, args.images, resume=args.resume)
     elif args.command == "evaluate-3d":
         from fruit3dgspp.object_extraction import stage_evaluate_3d
         res = stage_evaluate_3d(args.out, cfg, args.object_id, args.reference_3d)

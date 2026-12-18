@@ -53,7 +53,9 @@ CHOICES = {
     ("semantic_field", "reference", "label_format"): ("indexed_png", "binary_target"),
     ("semantic_field", "prototypes", "reduce"): ("logmeanexp", "max", "mean"),
     ("semantic_field", "head", "mode"): ("none", "token", "token_render"),
-    ("object_segmentation", "backend"): ("legacy_cc", "boundary_cc", "graph_cut", "joint"),
+    ("object_segmentation", "backend"): ("legacy_cc", "boundary_cc", "graph_cut", "joint", "mcm"),
+    ("mcm", "sam_model_type"): ("vit_h", "vit_l", "vit_b"),
+    ("mcm", "observability"): ("contribution", "front_depth"),
     ("instances", "method"): ("connected_components", "hdbscan_spatial", "hdbscan_joint",
                               "boundary_aware_fragments", "ncut", "seeded_microcluster", "hybrid_legacy",
                               "signed_fragment_merge"),
@@ -416,7 +418,7 @@ DEFAULTS = {
         "reference_boundary": True,   # registered reference labels add the "ref" cue on reference-visible edges
     },
     "object_segmentation": {
-        "backend": "graph_cut",       # legacy_cc | boundary_cc (P6a) | graph_cut (P6b) | joint (P7)
+        "backend": "graph_cut",       # legacy_cc | boundary_cc (P6a) | graph_cut (P6b) | joint (P7) | mcm (opt-in)
         "lambda": 1.0,                # Potts weight on the affinity
         "half_views": 2.0,            # reliability r = n / (n + half_views)
         "p_floor": 1e-4,
@@ -458,6 +460,69 @@ DEFAULTS = {
         "free_space_tol_rel": 0.05,   # depth tolerance relative to the fitted mean axis
         "max_free_space_violation": 0.2,
         "export_views": 4,            # supporting 2D overlays (0 = none)
+    },
+    # Opt-in MCM integration (features.mcm_regions, reasoning.mcm_instances): class-agnostic SAM proposals,
+    # MCM local merging, exact alpha-weighted proposal signatures, constrained cross-view association and
+    # per-Gaussian voting. Used only by propose-regions and object_segmentation.backend mcm. Every value is
+    # an initial setting fixed before any evaluation (upstream defaults where they exist), not a tuned one.
+    "mcm": {
+        "region_id": "",              # proposal cache <out>/regions/<id>; required by backend mcm
+        # propose-regions: SAM1 automatic mask generator (SAM-capable environment)
+        "sam_checkpoint": "",         # official SAM1 checkpoint (.pth); "" -> BLOCKED, never downloaded
+        "sam_model_type": "vit_h",
+        "sam_repo": "",               # folder containing the segment_anything package ("" = installed package)
+        "sam_device": "cuda",
+        "points_per_side": 64,        # dense prompts: small fruits (upstream 32)
+        "points_per_batch": 64,
+        "crop_n_layers": 1,
+        "pred_iou_thresh": 0.88,      # upstream quality gates (SAM's own estimates, not a measured IoU)
+        "stability_score_thresh": 0.95,
+        "box_nms_thresh": 0.7,        # segment_anything default (upstream wrapper 0.2 suppressed nested masks)
+        "min_mask_region_area": 0,    # SAM small hole / island post-processing (0 = off)
+        "min_area_px": 32,            # proposals / pieces below this many ORIGINAL-image pixels are dropped
+        # local regions (object-extract)
+        "local_merge": True,
+        "region_min_known": 0.35,     # known coverage / alpha coverage of a region for a confident class
+        "region_min_target": 0.5,     # winner probability of a confident region (every class)
+        "containment": 0.9,           # overlap / smaller area above which a proposal is nested in another
+        "depth_min_alpha": 0.9,       # rendered depth is evidence only where the accumulated alpha >= this
+        "merge": {                    # upstream MaskFeatureConfig defaults (legacy merge rule)
+            "feature_sim_threshold": 0.75,
+            "feature_margin": 0.10,
+            "feature_weight": 1.0,
+            "edge_strength_threshold": 0.25,
+            "edge_penalty": 0.8,
+            "log_sigma": 2.0,
+            "laplacian_ksize": 3,
+            "adjacency_dilation": 2,
+            "min_contact_ratio": 0.01,
+            "max_bbox_gap": 4,
+            "max_merge_iterations": 500,
+            "depth_diff_threshold": 0.15,     # on the per-view robust [0, 1] rendered-depth normalisation
+            "depth_boundary_threshold": 0.25,
+            "depth_weight": 0.5,
+            "depth_boundary_weight": 1.0,
+            "depth_gradient_sigma": 1.0,
+        },
+        # exact signatures and cross-view association
+        "signature_chunk": 8,         # region masks per transpose render
+        "signature_min_fraction": 0.05,   # f_vri below this does not count as region support
+        "observability": "contribution",  # observed in a view: omega = z / max z >= signature_min_fraction;
+                                          # front_depth = graph depth test (measured too strict on real 3DGS)
+        "min_overlap": 0.25,          # also the composite-region threshold (share explained by another cluster)
+        "min_shared_gaussians": 8,
+        "min_common_fraction": 0.20,
+        "min_cosine": 0.60,
+        "geometry_weight": 0.35,      # upstream weight: edge score (1 - w) cos + w weighted-Jaccard, after the gates
+        "conflict_max_overlap": 0.05, # co-observed signatures overlapping at most this -> cannot-link
+        "association_margin": 0.05,   # a conflict-blocked edge within this of the accepted one -> ambiguous
+        # per-Gaussian voting
+        "min_vote_views": 2,
+        "min_vote_share": 0.60,
+        "min_vote_margin": 0.15,
+        "min_vote_informative": 0.5,  # informative / (informative + unknown) vote mass needed to decide
+        "refine_ambiguous": False,    # also accept supported, not confidently non-fruit, unknown-class Gaussians
+        "export_views": 4,            # diagnostic panels under objects/<id>/mcm/views (0 = none)
     },
     "execution": {
         "seed": 42,
@@ -578,9 +643,42 @@ def validate(cfg):
         raise ValueError("semantic_field temperatures must be >= 0 (prototype temperature > 0)")
     if set(cfg["object_graph"]["affinity_weights"]) - {"m", "v", "rgb", "plane", "k"}:
         raise ValueError("object_graph.affinity_weights keys must be among m, v, rgb, plane, k")
+    _validate_mcm(cfg["mcm"])
     if cfg["features"]["compression"] == "pca" and cfg["features"]["compression_dim"] < 1:
         raise ValueError("features.compression_dim must be >= 1 for PCA")
     return cfg
+
+
+def _validate_mcm(mc):
+    """Numeric ranges of the mcm section (types are checked by _check_types)."""
+    def is_int(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+    fractions = ("pred_iou_thresh", "stability_score_thresh", "box_nms_thresh", "region_min_known",
+                 "region_min_target", "containment", "depth_min_alpha", "signature_min_fraction", "min_overlap",
+                 "min_common_fraction", "geometry_weight", "conflict_max_overlap", "min_vote_share",
+                 "min_vote_margin", "min_vote_informative")
+    bad = [k for k in fractions if not 0.0 <= mc[k] <= 1.0]
+    if not -1.0 <= mc["min_cosine"] <= 1.0:
+        bad.append("min_cosine")
+    if not 0.0 <= mc["association_margin"] <= 1.0:
+        bad.append("association_margin")
+    counts = {"points_per_side": 1, "points_per_batch": 1, "crop_n_layers": 0, "min_mask_region_area": 0,
+              "min_area_px": 1, "signature_chunk": 1, "min_shared_gaussians": 1, "min_vote_views": 1,
+              "export_views": 0}
+    bad += [k for k, lo in counts.items() if not is_int(mc[k]) or mc[k] < lo]
+    if is_int(mc["signature_chunk"]) and mc["signature_chunk"] > 64:
+        bad.append("signature_chunk (<= 64)")
+    mg = mc["merge"]
+    ints = {"laplacian_ksize": 1, "adjacency_dilation": 1, "max_bbox_gap": 0, "max_merge_iterations": 0}
+    bad += ["merge." + k for k, lo in ints.items() if not is_int(mg[k]) or mg[k] < lo]
+    bad += ["merge." + k for k in ("feature_margin", "feature_weight", "edge_strength_threshold", "edge_penalty",
+                                   "log_sigma", "min_contact_ratio", "depth_diff_threshold",
+                                   "depth_boundary_threshold", "depth_weight", "depth_boundary_weight",
+                                   "depth_gradient_sigma") if mg[k] < 0]
+    if not -1.0 <= mg["feature_sim_threshold"] <= 1.0:
+        bad.append("merge.feature_sim_threshold")
+    if bad:
+        raise ValueError("mcm settings out of range: {}".format(", ".join(bad)))
 
 
 def parse_override(text):

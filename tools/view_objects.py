@@ -1,7 +1,7 @@
 """Interactive Open3D viewer of one object-extract result (legacy env; needs a display).
 
   PYTHONPATH=.:src ~/miniconda3/envs/gaussian_splatting/bin/python tools/view_objects.py \
-      --out R --object-id OBJ_ID [--check]
+      --out R [--object-id OBJ_ID | latest] [--backend mcm] [--check]
 
 Shows the Gaussian centres of <out>/objects/<id>/scene_labeled.ply (every Gaussian, original
 order) with the boxes of objects.json. Keys:
@@ -71,11 +71,20 @@ def box_linesets(objects, key, colors):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True, help="run folder")
-    ap.add_argument("--object-id", required=True, help="object-extract id (<out>/objects/<id>)")
+    ap.add_argument("--object-id", default="latest", help="object-extract id (<out>/objects/<id>) or `latest` "
+                    "(default: the newest finished extraction, optionally of --semantic-id / --backend)")
+    ap.add_argument("--semantic-id", help="restrict --object-id latest to extractions of this semantic field")
+    ap.add_argument("--backend", help="restrict --object-id latest to this segmentation backend (e.g. mcm, joint)")
     ap.add_argument("--point-size", type=float, default=2.0)
     ap.add_argument("--check", action="store_true", help="load and summarise only (no window)")
     args = ap.parse_args()
 
+    from fruit3dgspp.run_ids import resolve
+    try:
+        args.object_id = resolve(args.out, "objects", args.object_id, semantic_id=args.semantic_id,
+                                 backend=args.backend, flag="--object-id")
+    except ValueError as e:
+        raise SystemExit(str(e))
     import open3d as o3d
     from fruit3dgspp.config import load_config
     from fruit3dgspp.reasoning.semantic_classes import CLASS_NAMES

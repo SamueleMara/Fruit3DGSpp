@@ -36,6 +36,12 @@ object-extract -> <out>/objects/<object_id>/
     hypotheses.json    every initial (candidate) and final hypothesis, fragment assignment and the
         energy trace (backend joint)
     views/*.png        supporting 2D overlays (diagnostics only)
+    mcm/               backend mcm only (reasoning.mcm_instances, additive): regions_global.json (per-view
+        regions, merges, clusters, decisions), association_edges.npz (every evaluated cross-view pair with
+        its cues and status), votes.npz (per-Gaussian vote statistics, original vs final class, origin),
+        views/*.png (RGB | SAM proposals | regions | 4-class render | region classes | global objects).
+        Proposals are read from <out>/regions/<mcm.region_id> (propose-regions) with hash checks and are
+        logged as generated artifacts (generated_region_files_opened), never as masks.
 evaluate-3d -> <out>/objects/<object_id>/metrics_3d.json
     NOT_EVALUATED unless an independent 3D reference is given (load_gt layout:
     provenance.json + gt_3d.npz with per-Gaussian instance ids and/or gt_centers.json).
@@ -526,6 +532,8 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
     payload = {"version": OBJECTS_VERSION, "semantic_id": semantic_id, "semantic_digest": srec["input_digest"],
                "object_segmentation": sc, "object_graph": ogc, "objects": oc, "graph": cfg["graph"],
                "seed": cfg["execution"]["seed"]}
+    if backend == "mcm":                     # mcm-only identity: earlier backends keep their artifact ids
+        payload.update(_mcm_payload(out, cfg))
     digest = _digest(payload)
     oid = object_id or "obj_{}_{}".format(backend, digest[:10])
     odir = objects_dir(out, oid)
@@ -588,6 +596,14 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                 sinfo["legacy_graph_edges"] = int(len(e["i"]))
             elif backend == "boundary_cc":
                 inst = OS.boundary_filtered_components(N, gi, gj, status, target, sc["min_object_gaussians"])
+            elif backend == "mcm":
+                # region association + voting replaces instance discovery (no seeded Potts / joint search first)
+                from fruit3dgspp.reasoning import mcm_instances as MI
+                mres = MI.extract_mcm_instances(dataset, out, cfg, srec, sem, cams, gaussians, pipe,
+                                                graph["node_h"], log)
+                inst, labels_sem, reason = mres["instance"], mres["semantic_class"], mres["reason"]
+                target = labels_sem == SC.TARGET
+                sinfo = mres["info"]
             else:
                 labels_sem, reason, sinfo = OS.seeded_potts(Pf, cls, valid, nv, gi, gj, w, status, sc, log=log)
                 target = labels_sem == SC.TARGET
@@ -603,6 +619,8 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
             entry.update(P._check_unchanged(cfg, gaussians, cams, g_hash, c_hash))
         entry["mask_files_opened"] = list(hits)
         entry["reference_label_files_opened"] = ref_files
+        if backend == "mcm":                 # generated artifacts, logged with hash and origin (not masks)
+            entry["generated_region_files_opened"] = mres["files"]
         membership = np.where(inst >= 0, np.where(valid, 1, 2), 0).astype(np.int8)
         ply, _ = checkpoint_ply_path(geometry, cfg["geometry"]["iteration"])
         os.makedirs(odir, exist_ok=True)
@@ -634,19 +652,24 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                       flags=_flags(ob, metric, fs.get(k)))
             recs.append(ob)
         bstat = {OG.STATUS[k]: int((status == k).sum()) for k in OG.STATUS}
+        codes = OS.UNRESOLVED_REASONS
+        if backend == "mcm":
+            from fruit3dgspp.reasoning import mcm_instances as MI
+            codes = MI.UNRESOLVED_REASONS
+            MI.write_mcm_diagnostics(odir, mres, sem["class"], cfg["semantic_field"]["colors"],
+                                     int(cfg["mcm"]["export_views"]))
         summary = {"objects_version": OBJECTS_VERSION, "object_id": oid, "input_digest": digest, "backend": backend,
                    "semantic_id": semantic_id, "semantic_arm": srec.get("arm"), "geometry_hash": g_hash,
                    "camera_hash": c_hash, "units": "metres (validated)" if metric else
                    "reconstruction units (metric scale NOT validated)",
                    "predicted_unique_objects": len(recs), "objects": recs,
                    "unresolved": {"target_gaussians_without_object": int(too_small.sum()),
-                                  "reasons": {OS.UNRESOLVED_REASONS[k]: int((reason == k).sum())
-                                              for k in OS.UNRESOLVED_REASONS if k}},
+                                  "reasons": {codes[k]: int((reason == k).sum()) for k in codes if k}},
                    "segmentation": sinfo, "graph": {"surface_graph": gmeta.get("diagnostics"), "affinity": adiag,
                                                     "boundary_status": bstat, "boundary_thresholds": thr,
                                                     "boundary_cue_counts": {k: int(v.sum()) for k, v in flags.items()},
                                                     "normal_orientation": orient_info},
-                   "membership_codes": MEMBERSHIP, "unresolved_codes": OS.UNRESOLVED_REASONS,
+                   "membership_codes": MEMBERSHIP, "unresolved_codes": codes,
                    "edge_status_codes": OG.STATUS,
                    "note": "objects are subsets of the original Gaussians (observed surfaces); fitted shapes are "
                            "INFERRED and kept separate from observed geometry"}
@@ -659,6 +682,20 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                      scene_ply=p_scene, boundary_status=bstat)
     P.record_stage(out, "object_extract/" + oid, entry)
     return entry
+
+
+def _mcm_payload(out, cfg):
+    """Input-digest entries of backend mcm: extraction settings (not the SAM ones), proposal cache digest, version."""
+    from fruit3dgspp.features.mcm_regions import SAM_SETTINGS, load_regions
+    from fruit3dgspp.reasoning.mcm_instances import MCM_VERSION
+    mc = cfg["mcm"]
+    if not mc["region_id"]:
+        raise ValueError("object-extract with backend mcm needs proposals: --region-id <reg_id> | latest "
+                         "(run propose-regions first)")
+    _, man = load_regions(out, mc["region_id"])
+    sam_only = set(SAM_SETTINGS) | {"sam_checkpoint", "sam_repo", "sam_device"}
+    return {"mcm": {k: v for k, v in mc.items() if k not in sam_only}, "mcm_version": MCM_VERSION,
+            "region_digest": man["input_digest"]}
 
 
 def read_reference_labels_checked(srefd):

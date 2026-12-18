@@ -1,0 +1,156 @@
+# Fruit3DGS++ minimal MCM integration (opt-in backend `mcm`): identical to object_extraction.yaml (the
+# config loader has no inheritance, so this is a copy: keep the shared sections in sync) except
+#   object_segmentation.backend: mcm   and the `mcm` section below.
+# Proposal-assisted, annotation-free: class-agnostic SAM1 proposals on RGB (not labels / GT / supervision)
+# grouped by MCM local merging and associated across views through EXACT rendered contributions of the
+# frozen 3DGS map; what a region is comes from the existing four-class semantic field. Outputs of this
+# backend must not be described as pure mask-free results.
+#
+#   propose-regions   SAM-capable env (torch + torchvision; segment_anything via mcm.sam_repo or installed)
+#   object-extract    legacy env (frozen renderer), --set mcm.region_id=<id printed by propose-regions>
+#
+# Every mcm value is an initial setting fixed BEFORE any evaluation (upstream MCM defaults where they
+# exist; src/fruit3dgspp/config.py documents each key), not a calibrated or tuned one.
+#
+# Fruit3DGS++ physical object extraction (arms P2-P7 of the next-steps plan):
+#   semantic-fit    four-class field (background / target fruit / leaf / wood, unknown status),
+#                   zero-shot text or one labelled reference (prototypes, soft-token head,
+#                   rendered reference loss)
+#   object-extract  class-agnostic boundary graph + segmentation backend + per-fruit Gaussian
+#                   subsets with observed and (separately) inferred geometry
+#   evaluate-3d     3D metrics only against an independent 3D reference, else NOT_EVALUATED
+# Every key is documented in src/fruit3dgspp/config.py (DEFAULTS); unknown keys fail. All numeric
+# values below are initial settings fixed BEFORE any evaluation, not tuned optima.
+#
+# Stages (environments as in run_fruit3dgspp.py):
+#   extract, encode-classes --class-set semantic_field         modern (DINOv3 / dino.txt)
+#   lift, build-graph, semantic-fit, object-extract            legacy (frozen 3DGS renderer)
+#   evaluate-3d                                                any
+pipeline: mask_free
+geometry:
+  iteration: -1
+  resolution: -1
+  allow_nonmetric: true
+  metric_validated: false      # reconstruction units: sizes / centres are NOT metric
+  depth_manifest: ""           # RGB only: no measured depth
+features:
+  visual_backend: dinov3
+  language_backend: dino_txt
+  dinov3_repo: /home/samuelemara/loopmap/submodules/dinov3
+  visual_weights: /home/samuelemara/ForceArtGS/checkpoints/dinov3/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth
+  language_weights: /home/samuelemara/.cache/torch/hub/checkpoints/dinov3_vitl16_dinotxt_vision_head_and_text_encoder-a442d8f5.pth
+  bpe_vocab: /home/samuelemara/.cache/fruit3dgspp/dinov3/bpe_simple_vocab_16e6.txt.gz
+  # one frozen token space for text, reference prototypes and the head (backbone tokens, as the
+  # official dino.txt segmentation notebook compares them with text)
+  language_patch_source: backbone
+  long_side: 0
+  fit: stretch
+  scales: [1]                  # single-scale baseline (multi-scale arm P4 not implemented)
+  cache_dtype: float16
+  compression: none
+lifting:
+  contributor_mode: full       # exact full-contributor lift (no top-K)
+  aggregation: pixel_weighted
+  feature_grid_mode: patch_area
+  channel_chunk: 64
+  min_view_support: 0.05
+  min_support: 0.5
+  min_views: 1
+  robust: none
+  optimize: false
+graph:                         # surface graph of build-graph (reused / cached in <out>/graph)
+  spacing_k: 12
+  k_neighbors: 24
+  radius_relative: 3.0
+  mutual: true
+  normal_max_ratio: 0.2
+  depth_tol: 2.0
+  acc_min: 0.9
+  samples: 5
+  min_samples: 2
+  min_pixel_separation: 2.0
+semantic_field:
+  fruit_type: ""               # required: --fruit-type lemon (never a generic "fruit")
+  temperature: 0.0             # dino.txt's trained logit scale
+  text_pooling: logmeanexp
+  min_views: 2
+  min_margin: 0.05
+  reference:
+    mode: none                 # set by semantic-fit --mode one-shot (registered_view) / zero-shot
+    label_format: indexed_png
+    class_map:                 # canonical four-class PNG: 0 bg, 1 fruit, 2 leaf, 3 wood, 255 void
+      - {value: 0, class: background}
+      - {value: 1, class: target_fruit}
+      - {value: 2, class: leaf}
+      - {value: 3, class: wood}
+      - {value: 255, class: ignore}
+    # legacy binary masks (v6 prompts: 255 fruit / 0 rest) are only readable as PARTIAL labels:
+    #   label_format: binary_target
+    #   class_map: [{value: 255, class: target_fruit}, {value: 0, class: non_target}]
+  prototypes:
+    enabled: true
+    min_purity: 0.9
+    per_class: 8
+    reduce: logmeanexp
+    temperature: 0.05
+  head:
+    mode: none                 # token (P3) | token_render (P5, registered reference only)
+    steps: 300
+    lr: 0.01
+    lambda_token: 1.0
+    lambda_render: 1.0
+    lambda_prior: 0.1
+    lambda_reg: 0.001
+    min_known_mass: 0.5
+    blocks: 4
+    val_every: 4
+    eval_every: 10
+    patience: 5
+  view_voting: true
+object_graph:
+  build_if_missing: true
+  min_free_views: 2
+  min_hard_cues: 2
+object_segmentation:
+  backend: mcm                 # opt-in (the shared default stays graph_cut; object_extraction.yaml uses joint)
+  min_object_gaussians: 30
+objects:
+  ellipsoid: true
+  export_views: 4
+mcm:
+  region_id: ""                # set per run: --set mcm.region_id=reg_<id> (from propose-regions)
+  # local SAM ViT-H checkpoint: md5 4b8939a88964f0f4ff5f5b2642c598a6 (checked 2026-12-18), the official release
+  # file name sam_vit_h_4b8939.pth; its sha256 is recorded in every proposal manifest
+  sam_checkpoint: /home/samuelemara/.cache/autodistill/segment_anything/sam_vit_h_4b8939.pth
+  sam_model_type: vit_h
+  # SAM1 sources (Grounded-Segment-Anything copy, commit fe24c03, no content changes; the vit_h builder is the
+  # plain SAM1 model). Used via sys.path: no package is installed. "" = an installed segment_anything.
+  sam_repo: "/media/samuelemara/Extreme SSD/Samuele/Backup_09_10_26/FruitNeRF/segmentation/grounded_sam/segment_anything"
+  sam_device: cuda
+  points_per_side: 64
+  points_per_batch: 64
+  crop_n_layers: 1
+  pred_iou_thresh: 0.88
+  stability_score_thresh: 0.95
+  box_nms_thresh: 0.7
+  min_mask_region_area: 0
+  min_area_px: 32
+  local_merge: true
+  region_min_known: 0.35
+  region_min_target: 0.5
+  signature_chunk: 8
+  observability: contribution  # observed in a view: rendering weight >= signature_min_fraction of its best view
+  min_overlap: 0.25
+  min_shared_gaussians: 8
+  min_common_fraction: 0.20
+  min_cosine: 0.60
+  min_vote_views: 2
+  min_vote_share: 0.60
+  min_vote_margin: 0.15
+  refine_ambiguous: false
+  export_views: 4
+execution:
+  seed: 42
+  fail_on_camera_change: true
+  fail_on_geometry_change: true
+  require_no_mask_access: true

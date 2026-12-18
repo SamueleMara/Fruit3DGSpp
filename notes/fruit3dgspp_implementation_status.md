@@ -721,3 +721,121 @@ $PYL run_fruit3dgspp.py object-extract --config $CFG --dataset $D --geometry $G 
 $PYL run_fruit3dgspp.py evaluate-3d --config $CFG --out $OUT --object-id <OBJ_ID>      # -> NOT_EVALUATED
 $PYL tools/view_objects.py --out $OUT --object-id <OBJ_ID>
 ```
+
+## Follow-up 2026-12-18 (g): MCM integration (spec `Fruit3DGSpp_CODEX_MCM_Integration.md`)
+
+Base: c4e0567 (uncommitted on top). **Proposal-assisted, annotation-free** (automatic SAM1 proposals on RGB);
+not a pure mask-free mode. Opt-in backend `object_segmentation.backend=mcm`; the default backend, the other
+backends, legacy code and the shared `UNRESOLVED_REASONS` are unchanged. **No real run yet**: every number below
+is from SYNTHETIC fixtures.
+
+### What was added
+- `src/fruit3dgspp/third_party/mcm/` — vendored MCM pieces (MIT, upstream commit 4725f5e, `LICENSE`,
+  `SOURCE.md` per-function mapping): LoG edges, adjacency / bbox gap, `legacy_should_merge` (edge / contact /
+  depth rule) without language fields; depth gradients mark pixels near unreliable depth as NaN.
+- `features/mcm_regions.py` — Stage A `propose-regions` (SAM1 automatic mask generator, one image at a time,
+  no auto-tune / device fallback; packed masks per view in `<out>/regions/<reg_id>/views/*.npz`; region id from
+  image bytes + SAM settings + checkpoint sha256 + SAM source hash, **not** the semantic id, so one proposal cache
+  serves zero-shot and one-shot fields with the same feature views); Stage B per-view regions: overlap
+  arbitration (confident first, smaller first) **before** the MCM merge (documented deviation: nested parents
+  would otherwise absorb children), class-gated legacy merge on rendered alpha-weighted depth (no depth network).
+- `reasoning/mcm_instances.py` — Stage C/D: exact per-view Gaussian signatures via `transpose_render`
+  (mass-conservation checked), pair cues (overlap gate, weighted Jaccard, shared support, co-observed fractions),
+  cannot-link evidence, descending-score constrained union-find, voting (cluster / non-fruit / unknown buckets),
+  semantic gate (+ optional `refine_ambiguous` promotion), objects need >= `min_vote_views` voting views.
+  Edge score = (1-w)·cosine + w·weighted Jaccard (overlap O stays the gate; with O as score, containment edges
+  were accepted before mutual ones and chained a touching pair).
+  **Composite regions**: a region that contains (>= `min_overlap` of the inner region's co-observed support,
+  inner explaining >= `min_overlap` of it) regions of two final clusters with cannot-link evidence between them
+  is ambiguous and votes unknown (spec: A-B-C joins with negative A-C evidence). Found on the synthetic fixture:
+  a pair region merged in 4 of 8 views formed its own same-surface cluster and absorbed one fruit's regions.
+- `object_extraction.py` (mcm branch, mcm-only input digest via `_mcm_payload`, additive `mcm/` diagnostics:
+  `regions_global.json`, `association_edges.npz`, `votes.npz`, `views/`), `config.py` (`mcm` section +
+  `_validate_mcm`), `run_fruit3dgspp.py` (`propose-regions`), `configs/fruit3dgspp/mcm.yaml`.
+- MCM features disabled per spec: semantic-only fallback, frame-gap matching, unconditional bridge edges, strict
+  same-view exclusivity, language merge cues. Unresolved reason codes 5 (no vote) / 6 (rejected object) live in
+  `mcm_instances.UNRESOLVED_REASONS` only.
+
+### Environments / SAM availability (checked)
+- `propose-regions`: `~/miniconda3/envs/grounded-sam2` (py3.10, torch 2.8+cu128, torchvision 0.23); SAM1 sources
+  via `mcm.sam_repo` = FruitNeRF Grounded-Segment-Anything copy (commit fe24c03, no content changes in
+  `segment_anything/`; `vit_h` builds the plain SAM1 decoder). `import_sam` verified in that env; `--dry-run`
+  passes (14 registered images). Checkpoint `~/.cache/autodistill/segment_anything/sam_vit_h_4b8939.pth`,
+  md5 4b8939a88964f0f4ff5f5b2642c598a6 (matches the official name). No install, no download.
+- encode-classes needs loopmap (DINOv3, PEP 604); semantic-fit / object-extract / tests need gaussian_splatting.
+- Not measured: SAM vit_h runtime / VRAM on the 8 GB laptop GPU with points_per_side 64 + crop_n_layers 1. If it
+  runs out of memory, lower `mcm.points_per_batch` (changes nothing in the masks, only batching) — record it.
+
+### Tests (synthetic only)
+- `test_mcm_regions.py` (9, CPU, fake SAM), `test_mcm_instances.py` (12, CPU), `test_mcm_extraction.py`
+  (1, GPU, rasterized toy scene: 3 same-species fruits, two touching, leaf plane, wood branch; injected proposals
+  rendered from the fixture's own labels + nested pair parent + tiny sub-part + one split fruit).
+- Full suite: 249 OK (2 skipped, as before); legacy `tests/`: 74 OK. ruff clean on new files.
+- The composite test fails its purity claim without the check (verified by disabling it: A and B join one object).
+- GPU fixture, measured (coverage = accepted / 500 Gaussians per fruit; synthetic, not evidence about real data):
+
+| arm | objects | mixed objects | coverage f0 / f1 / f2 |
+|---|---|---|---|
+| M2 mcm main (local_merge) | 3 | none | 0.298 / 0.282 / 0.746 |
+| M1 local_merge=false | 3 | none | 0.560 / 0.532 / 0.742 |
+| M3 refine_ambiguous | 3 | none | = M2 (no ambiguous semantics in the fixture) |
+| M0 joint | 3 | 2 (f0 468 + f1 29; f0 32 + f1 471) | f2 1.0 |
+
+  On flat-coloured renders the local merge has no LoG edge / depth step at the contact and joins the touching
+  pair in 4 of 8 views; those composite regions vote unknown, so M2 loses coverage on the pair versus M1. The
+  test asserts > 0.3 coverage only for the isolated fruit (the earlier 0.3 guess for all fruits was never met
+  after the composite check; purity, one object per fruit, >= 30 Gaussians and centre error < 0.05 are asserted).
+
+### Limitations
+- Cannot-link (disjoint co-observed supports) has a SPLIT bias: disjoint parts of one fruit look like two fruits;
+  the composite share test (inner >= `min_overlap` of the container) keeps small sub-parts from triggering it,
+  but a region covering many fruits each < `min_overlap` of it is not flagged.
+- Composite / ambiguous regions vote unknown: purity over coverage (informative fraction can drop below 0.5).
+- "Jointly observable" uses `front_visibility` (graph depth tolerance), because occluded Gaussians still get z > 0.
+- Descriptor purity threshold 0.5 is a fixed constant; arbitration before merging is a deviation from MCM.
+- 3D accuracy stays NOT_EVALUATED without an independent 3D reference.
+
+### First real run (lemons, user-launched 2026-12-18) and the observability fix
+Measured (zero-shot field `sem_zeroshot_lemon_4a4c4c6194`, proposals `reg_ba9c6f5cf5`, points_per_side 64 +
+crop_n_layers 1, ~90 s/view for SAM):
+- M2 `obj_mcm_f2e86c89c6`, M1 `obj_mcm_33a8776242`, M3 `obj_mcm_892f4793d7`: **1 object each** (~225-229
+  Gaussians, centroid (-1.90, 1.00, 6.00)); 3,138-3,142 of 3,367 target Gaussians unresolved. M0 joint
+  `obj_joint_938bdb7b3e`: 9 objects, 249 unresolved. No reference: correctness of either is NOT_EVALUATED.
+- Per view the regions are right (panel rgb_001: both visible lemons are separate target regions), 42 target
+  regions of 1,028 in 14 views. The loss is cross-view: of 170 recorded target pairs 105 were "insufficient
+  common support" (median overlap O 0.88 but common fraction c 0.09 < 0.20), 48 "insufficient shared support";
+  votes: median support views 0, 987 target Gaussians without any proposal vote.
+- Cause (read-only diagnostic with the production renderer functions): target Gaussians contribute
+  (omega >= 0.05) in a median 9 of 14 views but pass front_visibility in 1 (10-90%: 0-3); centre-to-rendered
+  depth residual median 7.7 x local spacing (tolerance 2). Mass-weighted share within tolerance 2/4/8/16
+  spacings: 0.36/0.54/0.74/0.91. front_visibility gated both association (J, c) and vote support.
+- Fix: `mcm.observability: contribution` (default; `front_depth` = previous behaviour for comparison):
+  observed in a view when omega >= signature_min_fraction, the renderer's own compositing weight (no new
+  threshold, nothing tuned on these data). Synthetic GPU fixture after the fix (synthetic, not evidence about
+  real data): M2 3 pure objects, coverage 0.54 / 0.57 / 0.99; M1 0.93 / 0.84 / 0.99; M3 = M2; M0 unchanged
+  (2 mixed). Real-data effect not measured yet (rerun object-extract; proposals are reused).
+
+### Commands (to be launched by the user)
+Ids resolve with `latest` (newest finished artifact in $OUT, printed to stderr; `fruit3dgspp/run_ids.py`):
+no placeholders to copy. Zero-shot field already done on 2026-12-18: `sem_zeroshot_lemon_4a4c4c6194`
+(target_fruit 3367 of 320,723 Gaussians, unknown 50,703 — measured by semantic-fit).
+```bash
+cd ~/Fruit3DGSpp
+D=/home/samuelemara/deep-image-matching/samuele/lemons_2026-02-19_positions
+G=/home/samuelemara/Fruit3DGS/output/lemons_rgbonly
+OUT=/home/samuelemara/Fruit3DGS/results/lemons/semdebug_clean
+CFG=configs/fruit3dgspp/mcm.yaml
+PYL="env PYTHONPATH=.:src:submodules/diff-gaussian-rasterization OMP_NUM_THREADS=1 $HOME/miniconda3/envs/gaussian_splatting/bin/python"
+PYS="env PYTHONPATH=.:src $HOME/miniconda3/envs/grounded-sam2/bin/python"
+X="--config $CFG --dataset $D --geometry $G --out $OUT --semantic-id latest"
+$PYS run_fruit3dgspp.py propose-regions --config $CFG --dataset $D --out $OUT --semantic-id latest --resume
+$PYL run_fruit3dgspp.py object-extract $X --region-id latest                                  # M2 main
+$PYL run_fruit3dgspp.py object-extract $X --region-id latest --set mcm.local_merge=false      # M1
+$PYL run_fruit3dgspp.py object-extract $X --region-id latest --set mcm.refine_ambiguous=true  # M3
+$PYL run_fruit3dgspp.py object-extract $X --backend joint                                     # M0
+$PYL tools/view_objects.py --out $OUT --backend mcm            # newest mcm extraction (--object-id <id> for another)
+$PYL run_fruit3dgspp.py evaluate-3d --config $CFG --out $OUT --object-id latest --backend mcm  # -> NOT_EVALUATED
+```
+M4 (one-shot field) needs a four-class reference, which does not exist: record BLOCKED, or run the partial binary
+reference of (f) as a separate unverified diagnostic; the same proposal cache is reused (`--region-id latest`
+picks a complete cache covering that field's feature views).
