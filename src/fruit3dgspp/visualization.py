@@ -141,6 +141,47 @@ def colorize_labels(label_map, rgb=None, alpha=0.6):
     return out
 
 
+OBJECT_VIEW_MODES = ("class", "instance", "uncertainty", "rgb")
+
+
+def object_point_colors(mode, data, class_colors, unknown_color):
+    """[N, 3] float colours in [0, 1] of an object-extract scene for one display mode.
+
+    Args:
+        mode: "class" (four-class colours, unknown / unresolved in unknown_color), "instance"
+            (one colour per object, non-members dark grey), "uncertainty" (viridis of the top-1
+            class probability; unresolved / no evidence in unknown_color) or "rgb" (the
+            Gaussians' view-independent colour, SH DC term).
+        data: dict of [N] arrays from scene_labeled.ply: semantic_class, instance_id,
+            unresolved_reason, p_<class> per class (-1 = no evidence), rgb [N, 3] in [0, 1].
+        class_colors: [4, 3] uint8 in class id order; unknown_color: [3] uint8.
+    """
+    N = len(data["semantic_class"])
+    unk = np.asarray(unknown_color, np.float64) / 255.0
+    if mode == "class":
+        cls = np.asarray(data["semantic_class"])
+        pal = np.asarray(class_colors, np.float64) / 255.0
+        out = np.where((cls >= 0)[:, None], pal[np.maximum(cls, 0)], unk)
+    elif mode == "instance":
+        ids = np.asarray(data["instance_id"])
+        out = np.full((N, 3), 0.25)
+        if (ids >= 0).any():
+            pal = label_colors(int(ids.max()) + 1).astype(np.float64) / 255.0
+            out[ids >= 0] = pal[ids[ids >= 0]]
+    elif mode == "uncertainty":
+        from matplotlib import cm
+        P = np.stack([data[k] for k in data if k.startswith("p_")], axis=1)
+        top = P.max(axis=1)
+        out = cm.viridis(np.clip(top, 0, 1))[:, :3]
+        bad = (top < 0) | (np.asarray(data["unresolved_reason"]) > 0)
+        out[bad] = unk
+    elif mode == "rgb":
+        out = np.clip(np.asarray(data["rgb"], np.float64), 0, 1)
+    else:
+        raise ValueError("unknown view mode {!r}; one of {}".format(mode, OBJECT_VIEW_MODES))
+    return out
+
+
 def colorize_scalar(V, vmin=0.0, vmax=1.0):
     """[H, W] float -> uint8 viridis image; NaN black."""
     from matplotlib import cm

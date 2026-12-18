@@ -243,6 +243,10 @@ class StageTests(unittest.TestCase):
         # same inputs and settings -> same id; other settings -> other id
         r2 = P.stage_encode_image_prompt(self.out, self.cfg, [self.img], [self.mask])
         self.assertEqual(r2["prompt_id"], pid)
+        # an explicit id already holding another prompt is refused (no stale prototypes under a reused name)
+        other = load_config(None, ["features.language_patch_source=backbone", "visual_prompt.other_prototypes=1"])
+        with self.assertRaises(ValueError):
+            P.stage_encode_image_prompt(self.out, other, [self.img], [self.mask], prompt_id=pid)
         q = P.stage_query(self.dataset, self.geometry, self.out, self.cfg, [], [], image_prompt=pid)
         self.assertEqual(q["status"], "DONE", q)
         self.assertEqual(q["query_id"], pid)
@@ -278,7 +282,11 @@ class StageTests(unittest.TestCase):
             for m, k, f in saved:
                 setattr(m, k, f)
         self.assertEqual(e["status"], "DONE")
-        m2 = P.read_json(os.path.join(self.out, "metrics.json"))["queries"][pid]["2d"]
+        self.assertFalse(os.path.exists(os.path.join(self.out, "metrics.json")))    # version-1 file untouched
+        mall = P.read_json(P.metrics_path(self.out))["queries"][pid]
+        self.assertEqual(mall["evaluation_version"], "2")
+        self.assertEqual(mall["view_identity"]["prompt_views_by_hash"], [self.prompt_name])
+        m2 = mall["2d"]
         splits = {v["image_name"]: v["split"] for v in m2["views"]}
         self.assertEqual(splits[self.prompt_name], "prompt")
         self.assertEqual(sum(s == "prompt" for s in splits.values()), 1)

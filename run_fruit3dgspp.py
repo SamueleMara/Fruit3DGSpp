@@ -1,11 +1,12 @@
 """Fruit3DGS++ (mask-free language-guided 3D reasoning) -- command-line entry point.
 
-Stages and the environment each runs in (see docs/fruit3dgspp_implementation_status.md):
+Stages and the environment each runs in (see notes/fruit3dgspp_implementation_status.md):
 
   inspect            legacy  record checkpoint, cameras, hashes
   extract            modern  dense DINOv3 (+ dino.txt) features -> <out>/features   (+ tiled local scales: features.scales)
   encode-text        modern  dino.txt text embeddings for a query -> <out>/text
-  encode-classes     modern  verbatim dino.txt embeddings of the semantic-debugger prompt families -> <out>/text
+  encode-classes     modern  verbatim dino.txt embeddings of a class set's prompt families -> <out>/text
+                             (--class-set semantic_debugger [default] | semantic_field [+ --fruit-type])
   encode-image-prompt any/modern  class prototypes from labelled prompt images (--prompt-image I --prompt-mask M)
                              -> <out>/text + <out>/prompts/<id>; any env when every prompt image is a cached
                              view, else modern (DINOv3). Replaces the text vectors: query / run --image-prompt <id>
@@ -20,10 +21,18 @@ Stages and the environment each runs in (see docs/fruit3dgspp_implementation_sta
   query              legacy  3D relevance + graph diffusion -> <out>/queries/<id>
   instances          legacy  instance reasoning (G1-G5 or signed_fragment_merge [--field-id]) + PLY / OBB export
   visualize          legacy  rendered PNG panels (predictions)
-  evaluate           legacy  metrics against evaluation-only ground truth -> <out>/metrics.json
+  evaluate           legacy  metrics against evaluation-only ground truth -> <out>/metrics.v2.json
+                             (evaluation version 2; the version-1 metrics.json is never rewritten)
   semantic-debug     legacy  3-class (fruit/leaf/branch) per-Gaussian semantics, view consistency, PLYs and
                              rerendered maps of a lifted field [--field-id direct|optimized|distilled]
                              -> <out>/semantic_debugger (needs encode-classes first)
+  semantic-fit       legacy  four-class semantic field (background / target fruit / leaf / wood, unknown status):
+                             --mode zero-shot | one-shot (--reference-image I --reference-label L, one labelled view)
+                             -> <out>/semantics/<id> (needs encode-classes --class-set semantic_field)
+  object-extract     legacy  boundary graph + segmentation backend (object_segmentation.backend) + per-fruit
+                             Gaussian subsets, observed / inferred geometry -> <out>/objects/<id> (--semantic-id)
+  evaluate-3d        any     3D metrics of an extraction against an independent 3D reference (--reference-3d),
+                             otherwise NOT_EVALUATED -> <out>/objects/<id>/metrics_3d.json
   run                legacy  lift -> [optimize] -> [compress] -> query -> instances -> visualize
                              (features and text embeddings must exist; optional stages only when enabled)
 
@@ -37,6 +46,16 @@ Examples:
       --prompt-image D/images/rgb_015.png --prompt-mask LABELS/rgb_015.png
   python run_fruit3dgspp.py query --config configs/fruit3dgspp/visual_prompt.yaml --dataset D --geometry M \
       --out R --image-prompt vp_<id>
+  python run_fruit3dgspp.py encode-classes --class-set semantic_field --fruit-type lemon \
+      --config configs/fruit3dgspp/object_extraction.yaml --out R
+  python run_fruit3dgspp.py semantic-fit --config configs/fruit3dgspp/object_extraction.yaml --dataset D \
+      --geometry M --out R --mode zero-shot --fruit-type lemon
+  python run_fruit3dgspp.py semantic-fit --config configs/fruit3dgspp/object_extraction.yaml --dataset D \
+      --geometry M --out R --mode one-shot --fruit-type lemon --reference-image D/images/rgb_015.png \
+      --reference-label LABELS/rgb_015.png --reference-source "human annotation (who, when)"
+  python run_fruit3dgspp.py object-extract --config configs/fruit3dgspp/object_extraction.yaml --dataset D \
+      --geometry M --out R --semantic-id sem_<id>
+  python run_fruit3dgspp.py evaluate-3d --out R --object-id obj_<id> [--reference-3d GT3D]
 """
 
 import argparse
@@ -49,7 +68,8 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 sys.path.insert(0, ROOT)
 
 COMMANDS = ["inspect", "extract", "encode-text", "lift", "observe", "build-graph", "mine-pairs", "train-field", "partition", "optimize-features", "compress", "query", "instances",
-            "visualize", "evaluate", "run", "encode-classes", "semantic-debug", "encode-image-prompt"]
+            "visualize", "evaluate", "run", "encode-classes", "semantic-debug", "encode-image-prompt",
+            "semantic-fit", "object-extract", "evaluate-3d"]
 NEEDS = {"inspect": ("dataset", "geometry"), "extract": ("dataset",), "encode-text": ("prompt",),
          "lift": ("dataset", "geometry"), "observe": ("dataset", "geometry"), "build-graph": ("dataset", "geometry"),
          "mine-pairs": (), "train-field": (), "partition": (), "optimize-features": ("dataset", "geometry"), "compress": (),
@@ -58,7 +78,9 @@ NEEDS = {"inspect": ("dataset", "geometry"), "extract": ("dataset",), "encode-te
          "evaluate": ("dataset", "geometry", "query_id", "ground_truth"),
          "run": ("dataset", "geometry"),
          "encode-classes": (), "semantic-debug": ("dataset", "geometry"),
-         "encode-image-prompt": ("prompt_image", "prompt_mask")}
+         "encode-image-prompt": ("prompt_image", "prompt_mask"),
+         "semantic-fit": ("dataset", "geometry", "mode"), "object-extract": ("dataset", "geometry", "semantic_id"),
+         "evaluate-3d": ("object_id",)}
 # semantic-debug --field-id: which lifted field of the text-aligned space is debugged
 LIFTED_VARIANTS = ("direct", "optimized", "distilled")
 
@@ -86,6 +108,20 @@ def parse_args(argv=None):
     p.add_argument("--debug-out", help="semantic-debug output folder (default <out>/semantic_debugger)")
     p.add_argument("--ground-truth", help="evaluation-only ground-truth folder (evaluate only)")
     p.add_argument("--dims", nargs="+", type=int, help="PCA sizes for compress (default features.compression_dim)")
+    p.add_argument("--class-set", default="semantic_debugger", choices=("semantic_debugger", "semantic_field"),
+                   help="encode-classes: prompt families to encode")
+    p.add_argument("--fruit-type", help="semantic-fit / encode-classes: species (sets semantic_field.fruit_type)")
+    p.add_argument("--mode", choices=("zero-shot", "one-shot"), help="semantic-fit: zero-shot text field, or one "
+                   "labelled reference (registered view: prototypes + head + rendered loss; other image: prototypes "
+                   "+ token head only)")
+    p.add_argument("--reference-image", help="semantic-fit one-shot: the labelled image")
+    p.add_argument("--reference-label", help="semantic-fit one-shot: its label image (semantic_field.reference.class_map)")
+    p.add_argument("--reference-source", help="semantic-fit one-shot: who / what produced the labels (recorded)")
+    p.add_argument("--reference-verified", action="store_true", help="semantic-fit: the labels are checked human "
+                   "annotations (default: unverified)")
+    p.add_argument("--semantic-id", help="semantic-fit: id to assign; object-extract: the semantic field to use")
+    p.add_argument("--object-id", help="object-extract: id to assign; evaluate-3d: the extraction to evaluate")
+    p.add_argument("--reference-3d", help="evaluate-3d: independent 3D reference folder (evaluation.load_gt layout)")
     p.add_argument("--views", type=int, default=4, help="cameras rendered by visualize")
     p.add_argument("--partition", help="visualize: also draw <out>/partitions/<name> (e.g. direct or a field id)")
     p.add_argument("--device", help="override features.device and execution.device")
@@ -93,6 +129,32 @@ def parse_args(argv=None):
     p.add_argument("--resume", action="store_true", help="skip extraction / lifting that is already up to date")
     p.add_argument("--dry-run", action="store_true", help="validate configuration, paths and estimate sizes only")
     return p.parse_args(argv)
+
+
+def semantic_fit_overrides(args, overrides):
+    """Config overrides of semantic-fit --mode, prepended / appended BEFORE the config is loaded and validated.
+
+    zero-shot: no reference, no head. one-shot: the reference paths / source / verified flag, and a
+    registered-view reference unless semantic_field.reference.mode is set explicitly (e.g.
+    external_prototypes); the stage checks the image bytes against the registered views.
+    """
+    overrides = list(overrides)
+    user_mode = any(o.startswith("semantic_field.reference.mode=") for o in overrides)
+    if args.mode == "zero-shot":
+        if user_mode:
+            raise SystemExit("semantic-fit --mode zero-shot uses no reference: drop semantic_field.reference.mode")
+        return overrides + ["semantic_field.reference.mode=none", "semantic_field.head.mode=none"]
+    if args.mode == "one-shot":
+        if not (args.reference_image and args.reference_label and args.reference_source):
+            raise SystemExit("semantic-fit --mode one-shot needs --reference-image, --reference-label and "
+                             "--reference-source")
+        head = [] if user_mode else ["semantic_field.reference.mode=registered_view"]
+        return head + overrides + [
+            "semantic_field.reference.image_path={}".format(json.dumps(args.reference_image)),
+            "semantic_field.reference.label_path={}".format(json.dumps(args.reference_label)),
+            "semantic_field.reference.source={}".format(json.dumps(args.reference_source)),
+            "semantic_field.reference.verified={}".format("true" if args.reference_verified else "false")]
+    return overrides
 
 
 def main(argv=None):
@@ -109,6 +171,10 @@ def main(argv=None):
                              "the lifted fields share dino.txt's text space (contrastive fields do not)".format(
                                  ", ".join(LIFTED_VARIANTS)))
         overrides.append("query.field_variant={}".format(args.field_id))
+    if args.fruit_type:
+        overrides.append("semantic_field.fruit_type={}".format(args.fruit_type))
+    if args.command == "semantic-fit":
+        overrides = semantic_fit_overrides(args, overrides)
     cfg = load_config(args.config, overrides)
 
     missing = [n for n in NEEDS[args.command] if not getattr(args, n)]
@@ -119,7 +185,7 @@ def main(argv=None):
             raise SystemExit("{}: give --image-prompt or --prompt/--negative-prompts, not both".format(args.command))
         if not args.image_prompt and not (args.prompt and args.negative_prompts):
             raise SystemExit("{} needs --prompt and --negative-prompts, or --image-prompt".format(args.command))
-    for n in ("dataset", "geometry", "ground_truth"):
+    for n in ("dataset", "geometry", "ground_truth", "reference_3d"):
         if getattr(args, n) and not os.path.isdir(getattr(args, n)):
             raise SystemExit("--{} is not a folder: {}".format(n.replace("_", "-"), getattr(args, n)))
     from fruit3dgspp import pipeline as P
@@ -140,7 +206,16 @@ def main(argv=None):
     elif args.command == "extract":
         res = P.stage_extract(args.dataset, args.out, cfg, args.images, resume=args.resume)
     elif args.command == "encode-classes":
-        res = P.stage_encode_classes(args.out, cfg)
+        res = P.stage_encode_classes(args.out, cfg, args.class_set)
+    elif args.command == "semantic-fit":
+        from fruit3dgspp.object_extraction import stage_semantic_fit
+        res = stage_semantic_fit(args.dataset, args.geometry, args.out, cfg, args.semantic_id)
+    elif args.command == "object-extract":
+        from fruit3dgspp.object_extraction import stage_object_extract
+        res = stage_object_extract(args.dataset, args.geometry, args.out, cfg, args.semantic_id, args.object_id)
+    elif args.command == "evaluate-3d":
+        from fruit3dgspp.object_extraction import stage_evaluate_3d
+        res = stage_evaluate_3d(args.out, cfg, args.object_id, args.reference_3d)
     elif args.command == "semantic-debug":
         from fruit3dgspp.semantic_debugger import stage_semantic_debug
         res = stage_semantic_debug(args.dataset, args.geometry, args.out, cfg, args.debug_out)

@@ -166,3 +166,78 @@ def write_instances_json(path, records, unassigned_candidates, meta):
     """Versioned instances.json sidecar."""
     write_json(path, {"schema_version": SCHEMA_VERSION, "instances": records,
                       "unassigned_candidate_gaussians": int(unassigned_candidates), **meta})
+
+
+# ------------------------------------------------------------------ object extraction exports (Phase IV / V)
+
+def write_object_plys(checkpoint_ply, out_dir, fields, object_ids):
+    """scene_labeled.ply (every Gaussian, original attributes + `fields`) and fruit_<k>.ply per object.
+
+    Args:
+        checkpoint_ply: frozen checkpoint PLY (never modified).
+        fields: list of (name, [N] array) appended to every vertex (gaussian_id is added here).
+        object_ids: [N] int (-1 = not an object member).
+
+    Returns:
+        (scene path, {object id: path}).
+    """
+    from plyfile import PlyData, PlyElement
+    v = PlyData.read(checkpoint_ply).elements[0].data
+    N = len(v)
+    for name, a in fields:
+        if len(a) != N:
+            raise ValueError("{} has {} rows, checkpoint has {} Gaussians".format(name, len(a), N))
+    full = _append_fields(v, [("gaussian_id", np.arange(N, dtype=np.int32))] + list(fields))
+    os.makedirs(out_dir, exist_ok=True)
+    p_scene = os.path.join(out_dir, "scene_labeled.ply")
+    PlyData([PlyElement.describe(full, "vertex")]).write(p_scene)
+    paths = {}
+    d = os.path.join(out_dir, "fruits")
+    os.makedirs(d, exist_ok=True)
+    ids = np.asarray(object_ids)
+    for k in np.unique(ids[ids >= 0]):
+        p = os.path.join(d, "fruit_{:04d}.ply".format(int(k)))
+        PlyData([PlyElement.describe(full[ids == k], "vertex")]).write(p)
+        paths[int(k)] = p
+    return p_scene, paths
+
+
+def write_edge_ply(path, points, i, j, edge_fields, point_fields=()):
+    """Debug graph: vertices (centres) + edges (vertex1, vertex2, per-edge fields), readable as a line set."""
+    from plyfile import PlyData, PlyElement
+    vd = [("x", "f4"), ("y", "f4"), ("z", "f4")] + [(n, a.dtype.str) for n, a in point_fields]
+    vv = np.empty(len(points), dtype=vd)
+    vv["x"], vv["y"], vv["z"] = points[:, 0], points[:, 1], points[:, 2]
+    for n, a in point_fields:
+        vv[n] = a
+    ed = [("vertex1", "i4"), ("vertex2", "i4")] + [(n, a.dtype.str) for n, a in edge_fields]
+    ee = np.empty(len(i), dtype=ed)
+    ee["vertex1"], ee["vertex2"] = i, j
+    for n, a in edge_fields:
+        ee[n] = a
+    PlyData([PlyElement.describe(vv, "vertex"), PlyElement.describe(ee, "edge")]).write(path)
+    return path
+
+
+def observed_obbs(means, object_ids, json_path):
+    """Observed-surface OBBs (legacy format, outlier-filtered centres) keyed by object id."""
+    from utils.visualize_clusters import save_cluster_obbs_json
+    ids = np.asarray(object_ids)
+    keep = np.zeros(len(ids), dtype=bool)
+    for lab in np.unique(ids[ids >= 0]):
+        members = np.nonzero(ids == lab)[0]
+        keep[members[robust_inliers(means[members])]] = True
+    obb = save_cluster_obbs_json(means[keep], ids[keep], json_path, method="pca", sort_axes_by_extent=True,
+                                 save_rotation_matrix=True) if keep.any() else {"boxes": []}
+    return {b["cluster_id"]: b for b in obb["boxes"]}, keep
+
+
+def inferred_shape_box(shape):
+    """Inferred-shape OBB {center, rotation_matrix, extent (full lengths)} of a fitted sphere / ellipsoid, or None."""
+    from fruit3dgspp.reasoning.fruit_objects import hypothesis_from_shape
+    h = hypothesis_from_shape(shape)
+    if h is None:
+        return None
+    c, R, a = h
+    return {"center": np.asarray(c).tolist(), "rotation_matrix": np.asarray(R).tolist(),
+            "extent": (2.0 * np.asarray(a)).tolist(), "note": "INFERRED shape (fit), not observed surface"}

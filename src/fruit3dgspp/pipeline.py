@@ -221,25 +221,38 @@ def stage_extract(dataset, out, cfg, images_subdir="images", resume=False):
     return entry
 
 
-def stage_encode_classes(out, cfg):
-    """Verbatim dino.txt embeddings of the semantic-debugger prompt families (modern env).
+def class_set_prompts(cfg, class_set):
+    """Every prompt of a class set: "semantic_debugger" (3 classes) or "semantic_field" (4 classes,
+    species filled in from semantic_field.fruit_type)."""
+    if class_set == "semantic_debugger":
+        from fruit3dgspp.reasoning.semantic_debug import all_prompts
+        return all_prompts(cfg["semantic_debugger"]["prompts"])
+    if class_set == "semantic_field":
+        from fruit3dgspp.reasoning import semantic_classes as SC
+        sf = cfg["semantic_field"]
+        return SC.all_prompts(SC.fill_prompts(sf["prompts"], sf["fruit_type"]))
+    raise ValueError("unknown class set {!r}".format(class_set))
 
-    Every prompt of semantic_debugger.prompts is encoded as written (template
-    "{}"), through the same encode_queries as encode-text; the file also
-    records dino.txt's trained logit scale.
+
+def stage_encode_classes(out, cfg, class_set="semantic_debugger"):
+    """Verbatim dino.txt embeddings of a class set's prompt families (modern env).
+
+    Every prompt of the set (class_set_prompts) is encoded as written
+    (template "{}"), through the same encode_queries as encode-text; the file
+    also records dino.txt's trained logit scale.
     """
     import copy
     from fruit3dgspp.features.extract import encode_queries
-    from fruit3dgspp.reasoning.semantic_debug import all_prompts
     c2 = copy.deepcopy(cfg)
     c2["query"]["prompt_templates"] = ["{}"]
     with _Stage(cfg) as entry:
+        entry["class_set"] = class_set
         try:
-            emb, base = encode_queries(out, c2, all_prompts(cfg["semantic_debugger"]["prompts"]))
+            emb, base = encode_queries(out, c2, class_set_prompts(cfg, class_set))
             entry.update(status="DONE", path=base, labels=emb.labels, space_id=emb.space_id, templates=["{}"])
         except BlockedError as e:
             entry.update(status="BLOCKED", reason=str(e))
-    record_stage(out, "encode_classes", entry)
+    record_stage(out, "encode_classes" if class_set == "semantic_debugger" else "encode_classes/" + class_set, entry)
     return entry
 
 
@@ -267,6 +280,37 @@ def load_image_prompt(out, prompt_id):
     if not os.path.exists(p):
         raise FileNotFoundError("no image prompt {} (run encode-image-prompt first): {}".format(prompt_id, p))
     return read_json(p)
+
+
+def encoder_identity(out, encoder):
+    """'<arch>@sha256:<weights hash>' of the DINOv3 backbone that produced a feature map.
+
+    The weights file is hashed once per (path, size, mtime) and memoised in
+    <out>/provenance/file_sha256.json; a missing file gives '<arch>@missing:<path>'.
+    """
+    from fruit3dgspp.provenance import file_fingerprint
+    arch = str(encoder.get("arch", "?")).split("_dinotxt")[0]
+    path = encoder.get("backbone_weights") or encoder.get("weights")
+    sha = file_fingerprint(path, os.path.join(out, "provenance", "file_sha256.json"))
+    return "{}@{}".format(arch, "sha256:" + sha if sha else "missing:" + str(path))
+
+
+def _check_prompt_id_free(out, prompt_id, image_sha256, label_sha256, settings):
+    """Refuse to overwrite prompt `prompt_id` with different inputs or settings.
+
+    Re-encoding the same images, labels and settings under the same id is
+    allowed (identical content); anything else must get a new id, so stale
+    prototypes can never be read under a reused name.
+    """
+    try:
+        old = load_image_prompt(out, prompt_id)
+    except FileNotFoundError:
+        return
+    same = ([r["image_sha256"] for r in old["images"]] == list(image_sha256)
+            and old.get("label_image_sha256") == list(label_sha256) and old.get("settings") == settings)
+    if not same:
+        raise ValueError("prompt id {} already holds a prompt with other images, labels or settings ({}); "
+                         "choose another --image-prompt id".format(prompt_id, prompt_dir(out, prompt_id)))
 
 
 def stage_encode_image_prompt(out, cfg, images, masks, prompt_id=None):
@@ -312,7 +356,10 @@ def stage_encode_image_prompt(out, cfg, images, masks, prompt_id=None):
             feats = [prompt_image_features(p, out, cfg, enc) for p in images]
         from fruit3dgspp.features.extract import preprocessing_record
         settings["preprocessing"] = dict(preprocessing_record(cfg), scale=1)
+        # backbone identity: architecture + weights bytes (a prompt from other weights gets another id)
+        settings["encoder"] = sorted({encoder_identity(out, f[0].encoder) for f in feats})
         pid = prompt_id or VP.make_prompt_id([f[1]["image_sha256"] for f in feats], mask_sha, settings)
+        _check_prompt_id_free(out, pid, [f[1]["image_sha256"] for f in feats], mask_sha, settings)
         samples = {n: [] for n in names}
         per_image, tok_cls = [], []
         for path, mpath, (lab, _), (fmap, src) in zip(images, masks, label_maps, feats):
@@ -912,6 +959,7 @@ def stage_query(dataset, geometry, out, cfg, targets, competitors, query_id=None
         if prompt_rec is not None:
             prompt_info = {"prompt_source": prompt_rec["prompt_source"], "prompt_id": image_prompt,
                            "prompt_images": [r["image_name"] for r in prompt_rec["images"]],
+                           "prompt_image_sha256": [r["image_sha256"] for r in prompt_rec["images"]],
                            "prompt_samples": {n: c["samples"] for n, c in prompt_rec["classes"].items()}}
         write_json(os.path.join(qdir, "query.json"), dict(info, query_id=qid, prompts=text.prompts,
                                                            field_variant=variant_name(cfg), affinity=affinity,
@@ -1166,12 +1214,25 @@ def stage_visualize(dataset, geometry, out, cfg, query_id=None, views=4, partiti
     return entry
 
 
+def metrics_path(out, version=None):
+    """<out>/metrics.v<version>.json (current evaluation version by default; version "1" = metrics.json)."""
+    from fruit3dgspp.evaluation import EVALUATION_VERSION
+    v = str(version or EVALUATION_VERSION)
+    return os.path.join(out, "metrics.json" if v == "1" else "metrics.v{}.json".format(v))
+
+
 def stage_evaluate(dataset, geometry, out, cfg, query_id, gt_dir, tolerances=(0.01, 0.02, 0.05)):
     """Metrics of one query's predictions against evaluation-only ground truth.
 
     The GT folder is given only here; its files are recorded. Writes
-    <out>/metrics.json (per query id) with measured values or explicit
-    missing entries.
+    <out>/metrics.v<EVALUATION_VERSION>.json (per query id) with measured
+    values or explicit missing entries; files of other evaluation versions
+    (metrics.json = version 1) are never rewritten.
+
+    Integrity: the cameras / geometry must be those the query was computed
+    on; instance labels must come from the same geometry; a view is a prompt
+    view when its image BYTES equal a prompt image (not by file name), and
+    byte-identical registered images under different names are reported.
     """
     from fruit3dgspp import evaluation as E
     from fruit3dgspp import visualization as V
@@ -1183,11 +1244,16 @@ def stage_evaluate(dataset, geometry, out, cfg, query_id, gt_dir, tolerances=(0.
     refined = np.load(os.path.join(qdir, "refined_semantics.npz"))["refined"]
     ipath = os.path.join(qdir, "instance_labels.npz")
     inst = np.load(ipath)["instance_id"] if os.path.exists(ipath) else None
+    if inst is not None and os.path.exists(os.path.join(qdir, "instances.json")):
+        ih = read_json(os.path.join(qdir, "instances.json")).get("geometry_hash")
+        if ih is not None and ih != q["geometry_hash"]:
+            raise ValueError("instances of {} were computed on another geometry".format(query_id))
     thr = cfg["semantic"]["foreground_threshold"]
     with _Stage(cfg) as entry, mask_access_audit(strict=False) as gt_files:
         gt = E.load_gt(gt_dir)
         verified = bool(gt["provenance"].get("verified", False))
-        metrics = {"query_id": query_id, "gt_dir": os.path.abspath(gt_dir), "gt_provenance": gt["provenance"],
+        metrics = {"query_id": query_id, "evaluation_version": E.EVALUATION_VERSION,
+                   "gt_dir": os.path.abspath(gt_dir), "gt_provenance": gt["provenance"],
                    "reference_status": "verified annotations" if verified else
                    "UNVERIFIED diagnostic reference, not ground truth: metrics measure agreement with it",
                    "threshold": thr, "note": "relevance scores are relative, not calibrated probabilities"}
@@ -1214,12 +1280,26 @@ def stage_evaluate(dataset, geometry, out, cfg, query_id, gt_dir, tolerances=(0.
             metrics["3d"] = {"status": "MISSING", "reason": "no gt_3d.npz"}
         if "semantic_2d" in gt or "instance_2d" in gt:
             scene, gaussians, cams, g_hash, c_hash = _load_geometry(dataset, geometry, cfg, entry=entry)
+            if g_hash != q["geometry_hash"] or c_hash != q["camera_hash"]:
+                raise ValueError("query {} was computed on other geometry / cameras than the evaluated ones".format(
+                    query_id))
             _, held, _ = _view_split(scene, cfg)
             pipe = default_pipe()
             per_view = []
             # "lifted": cameras the feature stages used; "heldout": excluded from all of them;
-            # "prompt": a view whose labels were the query's image prompt (scored, never aggregated)
-            prompt_views = set(q.get("prompt_images", []))
+            # "prompt": a view whose image bytes are one of the query's prompt images (scored, never aggregated)
+            from fruit3dgspp.provenance import image_identity, views_by_hash
+            hashes, duplicates = image_identity(dataset, [c.image_name for c in list(cams) + list(held)])
+            prompt_sha = q.get("prompt_image_sha256")
+            if prompt_sha is None and q.get("prompt_id"):
+                prompt_sha = [r["image_sha256"] for r in load_image_prompt(out, q["prompt_id"])["images"]]
+            prompt_views = set(views_by_hash(hashes, prompt_sha or []))
+            metrics["view_identity"] = {
+                "rule": "prompt view = registered view whose image sha256 equals a prompt image's",
+                "prompt_views_by_hash": sorted(prompt_views),
+                "prompt_names_without_matching_bytes": sorted(set(q.get("prompt_images", [])) - prompt_views),
+                "duplicate_registered_images": duplicates,
+                "views_without_image_file": sorted(n for n, h in hashes.items() if h is None)}
             for split_name, cam in [("lifted", c) for c in cams] + [("heldout", c) for c in held]:
                 if cam.image_name in prompt_views:
                     split_name = "prompt"
@@ -1246,6 +1326,9 @@ def stage_evaluate(dataset, geometry, out, cfg, query_id, gt_dir, tolerances=(0.
                     rec["instances_2d"] = E.instance_metrics(pi.reshape(-1), gi.reshape(-1))
                 if len(rec) > 1:
                     per_view.append(rec)
+            scored = {r["image_name"] for r in per_view}
+            metrics["views_without_reference"] = sorted(c.image_name for c in list(cams) + list(held)
+                                                        if c.image_name not in scored)
             metrics["2d"] = {"aggregate": E.pool_view_metrics([r for r in per_view if r["split"] != "prompt"]),
                              "aggregate_by_split": {s: E.pool_view_metrics([r for r in per_view if r["split"] == s])
                                                     for s in ("lifted", "heldout", "prompt")},
@@ -1264,13 +1347,15 @@ def stage_evaluate(dataset, geometry, out, cfg, query_id, gt_dir, tolerances=(0.
         else:
             metrics["localization"] = {"status": "MISSING", "reason": "no gt_centers.json or no instances"}
         if inst is not None:
+            metrics["unique_3d_instances_predicted"] = int(np.unique(inst[inst >= 0]).size)
             metrics["uncertainty"] = {
                 "candidate_unassigned_fraction": float((ref_fg & (inst < 0)).sum() / max(ref_fg.sum(), 1)),
                 "unknown_fraction": float((~ref_known).mean())}
     entry.update(status="DONE", query_id=query_id,
                  mask_folder_files_opened_as_ground_truth=list(gt_files))
-    mpath = os.path.join(out, "metrics.json")
-    allm = read_json(mpath) if os.path.exists(mpath) else {"schema_version": SCHEMA_VERSION, "queries": {}}
+    mpath = metrics_path(out)
+    allm = read_json(mpath) if os.path.exists(mpath) else {"schema_version": SCHEMA_VERSION,
+                                                           "evaluation_version": E.EVALUATION_VERSION, "queries": {}}
     allm["queries"][query_id] = metrics
     write_json(mpath, allm)
     log("[evaluate] {} -> {}".format(query_id, mpath))

@@ -1,7 +1,7 @@
 """Per-checkpoint evaluation report for every query (configuration) of a run.
 
-Reads <run>/metrics.json (written by `run_fruit3dgspp.py evaluate`) and the
-run manifest, and writes one Markdown report per run. Each configuration is
+Reads <run>/metrics.v<version>.json (written by `run_fruit3dgspp.py evaluate`;
+--metrics-version 1 = the historical metrics.json) and the run manifest, and writes one Markdown report per run. Each configuration is
 described from the configuration the stages actually recorded (manifest
 entries query/<id> and instances/<id>), not from a hand-written list. Pooled
 values are recomputed from the stored per-view records with the production
@@ -58,7 +58,8 @@ def summary_row(qid, split, agg, status, n3d):
         _r(ref.get("iou_pooled")), _r(ref.get("precision_pooled")), _r(ref.get("recall_pooled")))
     if ins:
         inst = "{} / {} | {} / {} / {} | {} / {} / {} | {} | {} | {}".format(
-            ins["pred_instances"], ins["reference_instances"], ins["tp"], ins["fp"], ins["fn"],
+            ins.get("pred_detections_2d_pooled"), ins.get("reference_detections_2d_pooled"),
+            ins["tp"], ins["fp"], ins["fn"],
             _r(ins["precision_pooled"]), _r(ins["recall_pooled"]), _r(ins["f1_pooled"]),
             _r(ins["pq_mean_over_views"]), ins["merges"], ins["splits"])
     else:
@@ -90,10 +91,11 @@ def per_view_table(views):
     return L
 
 
-def build_report(run, label):
-    """Markdown text of the report of one run."""
+def build_report(run, label, metrics_version=None):
+    """Markdown text of the report of one run (metrics of one evaluation version; default current)."""
     from fruit3dgspp.evaluation import pool_view_metrics
-    metrics = json.load(open(os.path.join(run, "metrics.json")))["queries"]
+    from fruit3dgspp.pipeline import metrics_path
+    metrics = json.load(open(metrics_path(run, metrics_version)))["queries"]
     stages = json.load(open(os.path.join(run, "manifest.json")))["stages"]
     some = next(iter(metrics.values()))
     prov = some.get("gt_provenance", {})
@@ -105,8 +107,9 @@ def build_report(run, label):
          "- **Reference: {}**".format(status_line),
          "- Reference source: {} (folder `{}`)".format(prov.get("source", "?"), some.get("gt_dir", "?")),
          "- 2D visible-mask metrics on the rendered registered views (not 3D IoU). Semantic and instance values are "
-         "pooled over views (sums of TP/FP/FN), PQ is the mean over views. Instance counts are summed over views; "
-         "`3D inst` is the number of predicted 3D instances.",
+         "pooled over views (sums of TP/FP/FN), PQ is the mean over views. `2D inst pred / ref` are detections "
+         "summed over views (one fruit seen in k views counts k times), not fruit counts; "
+         "`3D inst` is the number of predicted unique 3D instances.",
          "- split `lifted`: views used by the feature stages; `heldout`: views excluded from all of them "
          "(only present for runs with views.holdout*).", ""]
     hdr = ["| query | split | views | query status | 3D inst | raw IoU | raw P / R | refined IoU | refined P / R | "
@@ -138,8 +141,10 @@ def main(argv=None):
     ap.add_argument("--run", required=True)
     ap.add_argument("--label", required=True, help="e.g. 'clean RGB-only checkpoint'")
     ap.add_argument("--out", default="", help="default <run>/evaluation_report.md")
+    ap.add_argument("--metrics-version", default="", help="evaluation version to read (default: current; "
+                    "1 = historical metrics.json)")
     args = ap.parse_args(argv)
-    text = build_report(args.run, args.label)
+    text = build_report(args.run, args.label, args.metrics_version or None)
     out = args.out or os.path.join(args.run, "evaluation_report.md")
     with open(out, "w") as f:
         f.write(text)

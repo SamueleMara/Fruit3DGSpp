@@ -181,6 +181,32 @@ def rendered_depth(camera, gaussians, pipe):
     return out[0] / A.clamp(min=1e-12), A
 
 
+def front_visibility(camera, gaussians, pipe, h_t, depth_tol, acc_min):
+    """Front-visible Gaussians of one view and the lookup used to test them.
+
+    A Gaussian is FRONT-VISIBLE when its centre projects inside the image onto
+    a pixel with accumulated alpha >= acc_min whose rendered depth agrees with
+    its own camera-axis depth within depth_tol * h_i (h_t: [N] CUDA spacing).
+
+    Returns:
+        (front [N] bool CUDA, px, py, z [N] CUDA, lookup(x, y) -> (D, A, inside)).
+    """
+    import torch
+    H, W = int(camera.image_height), int(camera.image_width)
+    D, A = rendered_depth(camera, gaussians, pipe)
+    px, py, z = project(camera, gaussians.get_xyz.detach())
+
+    def lookup(x, y):
+        xi, yi = torch.round(x).long(), torch.round(y).long()
+        inside = (xi >= 0) & (xi < W) & (yi >= 0) & (yi < H)
+        xi, yi = xi.clamp(0, W - 1), yi.clamp(0, H - 1)
+        return D[yi, xi], A[yi, xi], inside
+
+    d0, a0, in0 = lookup(px, py)
+    front = in0 & (a0 >= acc_min) & ((z - d0).abs() <= depth_tol * h_t) & (z > 0)
+    return front, px, py, z, lookup
+
+
 def view_boundary_evidence(cameras, gaussians, i, j, h, cfg_graph, pipe=None, log=print):
     """Multi-view evidence along every edge segment (spec 6.1 B_view).
 
@@ -216,18 +242,7 @@ def view_boundary_evidence(cameras, gaussians, i, j, h, cfg_graph, pipe=None, lo
     tol, acc_min = float(g["depth_tol"]), float(g["acc_min"])
     ts = torch.linspace(0.0, 1.0, int(g["samples"]) + 2, device="cuda")[1:-1]
     for k, cam in enumerate(cameras):
-        H, W = int(cam.image_height), int(cam.image_width)
-        D, A = rendered_depth(cam, gaussians, pipe)
-        px, py, z = project(cam, xyz)
-
-        def lookup(x, y):
-            xi, yi = torch.round(x).long(), torch.round(y).long()
-            inside = (xi >= 0) & (xi < W) & (yi >= 0) & (yi < H)
-            xi, yi = xi.clamp(0, W - 1), yi.clamp(0, H - 1)
-            return D[yi, xi], A[yi, xi], inside
-
-        d0, a0, in0 = lookup(px, py)
-        front = in0 & (a0 >= acc_min) & ((z - d0).abs() <= tol * ht) & (z > 0)
+        front, px, py, z, lookup = front_visibility(cam, gaussians, pipe, ht, tol, acc_min)
         for s in range(0, E, 2_000_000):
             ii, jj = it[s:s + 2_000_000], jt[s:s + 2_000_000]
             both = front[ii] & front[jj]

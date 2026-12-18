@@ -547,3 +547,177 @@ Criterion verdict:
 - Leave-one-out prompts share the scene and the lifted Gaussians with the evaluation views (only the prompt view
   itself is excluded); the 10 unregistered prompts are the stronger test.
 - Image prototypes are global-scale only (features.scales [1]); multi-scale prompts are not implemented.
+
+## Follow-up 2026-12-18 (f): physical object extraction (spec `FRUIT3DGSpp_CODEX_NEXT_STEPS_AFTER_VISUAL_PROMPT.md`)
+
+**Status: implemented and tested on SYNTHETIC fixtures only. No real-data run was launched (runs are
+launched by the user; commands below). Numeric 3D accuracy: NOT_EVALUATED (no independent 3D reference
+exists). Nothing here is a real-scene result.** Base commit 51225f8; working tree not committed.
+
+### Files
+New:
+- `src/fruit3dgspp/native/maxflow.c`, `native/__init__.py`: exact Dinic max-flow in C (double capacities),
+  compiled on first use with gcc into `~/.cache/fruit3dgspp/native/maxflow_<sha1>.so` (source sha256
+  13bb62579557e2bc…); quantised scipy fallback (scipy 1.7's Edmonds-Karp was unusably slow).
+- `src/fruit3dgspp/reasoning/graph_cut.py`: exact binary submodular cut (Kolmogorov-Zabih construction, the
+  cut value is checked against the energy), Potts alpha-expansion (energy may never increase: checked),
+  finite seed clamping, local flip margin.
+- `src/fruit3dgspp/reasoning/semantic_classes.py`: four-class contract (0 background, 1 target_fruit, 2 leaf,
+  3 wood; -1 unknown; 255 annotation void), species prompts (a generic "fruit" is refused), count-normalised
+  log-mean-exp prompt pooling, prototype fusion that keeps P_text for classes absent from the reference,
+  status (known / unsupported / low view support / ambiguous).
+- `src/fruit3dgspp/features/reference_labels.py`: explicit pixel value -> class map (unlisted values fail,
+  no colour decoding), partial label sets (legacy 0/255 masks = {target_fruit} vs non_target {bg, leaf,
+  wood}), exact-integer resizing only, soft token labels, prototype samples.
+- `src/fruit3dgspp/training/semantic_head.py`: zero-initialised residual linear head on frozen features
+  (4 x D + 4 parameters), set-valued token loss, rendered-probability reference loss through the frozen
+  full-contributor renderer (eligibility from K(p) only), prior KL on invisible confident Gaussians,
+  spatial-block early stopping inside the reference image.
+- `src/fruit3dgspp/geometry/object_graph.py`: capped-covariance Mahalanobis gap, cues m / v / rgb / plane /
+  k (concavity) / free space, median-scaled affinity, boundary status (hard = >= 2 independent cues; colour
+  never a cut; missing normals are missing, not negative), reference-label boundary flags on label sets.
+- `src/fruit3dgspp/reasoning/object_segmentation.py`: P6a boundary-filtered CC; P6b seeded four-class Potts
+  on an ROI (fixed outside neighbours folded into unaries) with explicit unresolved reasons.
+- `src/fruit3dgspp/reasoning/fruit_objects.py`: Felzenszwalb fragments, robust sphere / ellipsoid fits,
+  inward-normal votes + mean shift, joint fragment assignment (alpha-expansion) with refit / removal / split
+  proposals accepted only when the fixed objective decreases (trace recorded).
+- `src/fruit3dgspp/object_extraction.py`: stages `semantic-fit`, `object-extract`, `evaluate-3d`.
+- `src/fruit3dgspp/provenance.py`: images identified by bytes, duplicates, reconstruction-training views
+  from cfg_args (regex, never eval), view roles, memoised weight fingerprints.
+- `configs/fruit3dgspp/object_extraction.yaml`; `tools/view_objects.py` (interactive Open3D viewer).
+- Tests: `test_graph_cut.py`, `test_semantic_field.py`, `test_semantic_head.py`, `test_object_graph.py`,
+  `test_fruit_objects.py`, `test_object_extraction.py`, `test_provenance.py`.
+Modified: `run_fruit3dgspp.py` (commands + `encode-classes --class-set`), `config.py` (sections
+semantic_field / object_graph / object_segmentation / objects + validation), `evaluation.py` (v2),
+`pipeline.py` (evaluate v2 + identity checks, encoder identity, class sets), `export.py` (object PLYs, edge
+PLY, observed / inferred boxes), `visualization.py` (object colours), `geometry/surface_graph.py`
+(`front_visibility` factored out, reused), `reasoning/semantic_debug.py` (`add_prob`),
+`tools/summarize_prompt_runs.py` / `summarize_evaluation.py` (v2 keys, matched-baseline refusal), tests
+`test_evaluation.py`, `test_views.py`, `test_visual_prompt.py`.
+
+### Phase I: evaluation version 2
+- Threshold-constrained lexicographic matching: max cardinality of admissible pairs (IoU >= threshold, or
+  distance <= tolerance), then max IoU / min distance; Hungarian on BIG +/- w with BIG = 2 min(P,G) max|w| + 1
+  (`evaluation.constrained_assignment`). The spec example [[0.51, 0.32], [25/76, 0]] gives one TP; checked
+  against exhaustive enumeration on 300 random cases.
+- G = 0: status NO_GT_INSTANCES (all predictions FP) or EMPTY_EMPTY; recall / F1 / PQ / AP None (never 0 or 1
+  by convention). Pooled 2D detections are named `pred_/reference_detections_2d_pooled` (not a fruit count);
+  `unique_3d_instances_predicted` reported separately.
+- `evaluate` writes `metrics.v2.json`; version-1 `metrics.json` files are never rewritten. Prompt views are
+  identified by image bytes; geometry / camera hashes of the instances and query are checked (raise).
+
+### Arms -> commands
+| Arm | Semantic route | Backend | How |
+|---|---|---|---|
+| P0 / P1 | text E1 / v6 image prompt | legacy CC | unchanged `query` / `instances` (now evaluated v2) |
+| P2 | `semantic-fit --mode zero-shot` (P2-text) or `--mode one-shot` with head none (P2-prototypes) | legacy CC on target | `object-extract --set object_segmentation.backend=legacy_cc` |
+| P3 | one-shot, `semantic_field.head.mode=token` | same | |
+| P4 | multiscale / robust lift | | **NOT IMPLEMENTED** (optional; single-scale `features.scales [1]`) |
+| P5 | one-shot registered view, `head.mode=token_render` | same | |
+| P6a | P2 zero-shot / P5 | `boundary_cc` | |
+| P6b | same | `graph_cut` | |
+| P7 | same | `joint` (default of the config) | |
+| P8 | contrastive refinement | | **SKIPPED**: no validated P7 on real data, no independent same-object pairs |
+
+### Decisions not fixed by the spec (all defaults set BEFORE any real-data result; none tuned on real data)
+- Text temperature: dino.txt's trained logit scale (1 / exp(logit_scale)); pooling log-mean-exp at the same
+  temperature. min_views 2, min_margin 0.05 for "known".
+- Head: Adam lr 0.01, 300 steps, eval every 10, patience 5, lambdas token 1 / render 1 / prior 0.1 /
+  reg 1e-3, 4 x 4 blocks with every 4th validation, min_known_mass 0.5, balance ratio <= 10.
+- Graph: covariances capped to [0.05 h, 1.0 h]; hard boundary = 2 cues among free space (>= 2 views), DINO
+  (strictly above its 0.9 quantile), concavity (kappa <= -0.2), gap (d_M >= 3), reference cut.
+- Segmentation: lambda 1, reliability n / (n + 2), seeds P >= 0.7 with >= 2 views, ROI P(target) >= 0.2
+  dilated 3 hops, ambiguity margin 0.05, minimum object 30 Gaussians (smaller: unresolved, never deleted).
+- Objects: Felzenszwalb scale 0.5; truncated Huber residual at 0.1 x mean axis; unresolved cost 0.4 x
+  outlier cost; model cost 20; ellipsoid accepted only if (centre, axes) are well conditioned with the
+  rotation profiled out (a sphere's rotation is unidentifiable), axis rel. std <= 0.2, BIC prefers it over
+  the sphere, and direction coverage >= 0.5. **min_coverage_ellipsoid 0.5 was set from SYNTHETIC caps of a
+  1.25:1 spheroid (1% noise): at coverage 0.39 an elongated shifted ellipsoid fits better than the truth
+  (RSS 0.0832 vs 0.0868: not identifiable); at 0.52 the axes were recovered within ~2%.**
+- Free-space check: an inferred surface sample with the rendered surface (alpha >= 0.9) more than 5% of the
+  mean axis behind it is "seen through"; > 20% violations downgrade the shape to observed_only.
+
+### Bugs found by the new tests (fixed)
+- DINO boundary cue used `v >= quantile(v)`: with ties (constant cue) EVERY edge was flagged; now strictly
+  above (regression test).
+- `transpose_render` was called under `torch.no_grad()` in the head setup (it differentiates internally):
+  failed on the first GPU run.
+- Split proposals initialised the second half with an old hypothesis index.
+- Ellipsoid conditioning used the full 9-parameter Jacobian (singular for any sphere); then a partial-cap
+  bias (see BIC / coverage above).
+- Gaussians without a valid feature were reported "outside_roi_unknown"; they are not nodes of the
+  build-graph surface graph (supported Gaussians only), now "insufficient_support".
+- An invalid `reference.class_map` was accepted when no reference was active; now always validated.
+- `semantic-fit --mode one-shot` set the registered-view mode only after the first config validation, so
+  `head.mode=token_render` was refused (found by a dry run); now `semantic_fit_overrides` (tested).
+
+### Tests (legacy env, OMP_NUM_THREADS=1)
+- `tests/fruit3dgspp`: **227 tests OK, 2 skipped** (opt-in real dino.txt smoke tests). The GPU tests ran
+  (CUDA + feature rasterizer present).
+- legacy `tests/`: 74 OK. ruff: no findings in new code (9 pre-existing E741 / E731 in pipeline.py /
+  export.py / instance.py unchanged).
+
+### Synthetic results (fixtures, NOT evidence about lemons)
+- Max-flow: 0 mismatches vs brute force on 300 random submodular energies; alpha-expansion within factor 2
+  and exact for 2 labels. Timing (native Dinic): 100k nodes / 1M edges 86 s for 2 sweeps; 300k / 3M 2501 s
+  -> graph cuts run on an ROI.
+- Phase V on noisy (1%) synthetic surfaces: two separate / touching / overlapping spheres -> 2 objects,
+  centres within 0.002 of the truth; two disconnected caps of one sphere -> 1 object; a plane -> 0 objects
+  (all unresolved); a 1.3 / 1.0 / 0.8 ellipsoid recovered; 10:1 unequal density -> centre within 0.001.
+- End to end (two spheres over a plane, 6 rendered views, 8-d toy features): zero-shot and one-shot
+  (render loss) fields, every backend -> 2 objects; fitted centres exact, observed centroids biased toward
+  the visible side (expected; reported separately); free-space violations ~4%; strict audit: no mask file
+  opened except the declared reference label.
+
+### Re-check (same day, before any real run)
+- Read-only check against the real inputs with `object_extraction.yaml`: 14 cameras at 1280 x 720, geometry /
+  camera hashes 8aa98036 / 1f4e30dd equal to the stored lifted field of `semdebug_clean` (321,426 Gaussians,
+  282,017 with a valid feature = 39k unsupported), camera order matches, `rgb_010` tokens served from the cache
+  (one-shot needs no encoder in the legacy env), four-class text BLOCKED until `encode-classes`, no mask file
+  opened. features / lifting / views settings equal to those the run folder was built with.
+- Free-space check: `rendered_depth` is alpha-normalised camera-axis depth, the same quantity as the projected
+  z it is compared with (not inverse depth).
+- Joint backend scale (SYNTHETIC): 30 partially visible 1.1:1 spheroids, some touching, 22,616 points, 1,143
+  fragments, 62 initial hypotheses -> 30 / 30 objects, every centre within 0.05, 51 s (CPU).
+- `object_labels.npz` no longer duplicates the edge list (~40 MB per run on the real graph); edge status /
+  affinity follow the edge order of `graph/surface_graph.npz`.
+- Tests rerun: 227 OK, 2 skipped.
+
+### Limitations / blockers
+- **No real run yet.** The SSD (`visual_prompt_clean` run, v6 prompt labels, text E1 baseline) is not
+  mounted; P0 / P1 re-evaluation under v2 needs it. The local run folder `~/Fruit3DGS/results/lemons/
+  semdebug_clean` has features (14 registered views) and the lifted field but no graph and no four-class text.
+- No four-class human annotation exists; the dataset's 0/255 masks are usable only as PARTIAL, UNVERIFIED
+  labels (`binary_target`), which give a target prototype but no leaf / wood / background prototypes.
+- Gaussians without own feature are not in the build-graph surface graph, so membership code 2 ("member
+  without feature, graph-supported") cannot occur with it; they stay unresolved (insufficient support).
+- The reconstruction was trained on all 14 registered views (eval=false): no registered view is novel to the
+  geometry; a registered reference is excluded from labels only.
+- Observed centroids and OBBs describe the visible surface; physical centres / sizes are INFERRED from fits
+  and reconstruction units are not metric.
+- Disk: ~2.8 GB free; the graph (~0.4 GB est.) and ~0.1 GB per object-extract run must fit.
+- P4 not implemented, P8 skipped (see table). The viewer needs a display (`--check` works headless).
+
+### Commands (to be launched by the user)
+```bash
+cd ~/Fruit3DGSpp
+D=/home/samuelemara/deep-image-matching/samuele/lemons_2026-02-19_positions
+G=/home/samuelemara/Fruit3DGS/output/lemons_rgbonly
+OUT=/home/samuelemara/Fruit3DGS/results/lemons/semdebug_clean
+CFG=configs/fruit3dgspp/object_extraction.yaml
+PYM=~/miniconda3/envs/loopmap/bin/python
+PYL="env PYTHONPATH=.:src:submodules/diff-gaussian-rasterization OMP_NUM_THREADS=1 $HOME/miniconda3/envs/gaussian_splatting/bin/python"
+$PYM run_fruit3dgspp.py encode-classes --class-set semantic_field --fruit-type lemon --config $CFG --out $OUT
+$PYL run_fruit3dgspp.py semantic-fit --config $CFG --dataset $D --geometry $G --out $OUT --mode zero-shot --fruit-type lemon
+# one-shot P5 with a PARTIAL, UNVERIFIED binary reference (registered view rgb_010; state the mask's real source)
+$PYL run_fruit3dgspp.py semantic-fit --config $CFG --dataset $D --geometry $G --out $OUT --mode one-shot \
+    --fruit-type lemon --reference-image $D/images/rgb_010.png --reference-label $D/masks/rgb_010.png \
+    --reference-source "<who / what produced masks/rgb_010.png>" \
+    --set semantic_field.reference.label_format=binary_target \
+    'semantic_field.reference.class_map=[{value: 255, class: target_fruit}, {value: 0, class: non_target}]' \
+    semantic_field.head.mode=token_render
+$PYL run_fruit3dgspp.py object-extract --config $CFG --dataset $D --geometry $G --out $OUT --semantic-id <SEM_ID>
+# other backends on the same field: --set object_segmentation.backend=legacy_cc | boundary_cc | graph_cut
+$PYL run_fruit3dgspp.py evaluate-3d --config $CFG --out $OUT --object-id <OBJ_ID>      # -> NOT_EVALUATED
+$PYL tools/view_objects.py --out $OUT --object-id <OBJ_ID>
+```

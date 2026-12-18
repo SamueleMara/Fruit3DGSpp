@@ -116,7 +116,7 @@ class PoolViewMetricsTests(unittest.TestCase):
         self.assertNotIn("semantic_2d_refined", a)
         i = a["instances_2d"]
         self.assertEqual((i["tp"], i["fp"], i["fn"], i["merges"], i["splits"]), (1, 1, 2, 1, 1))
-        self.assertEqual((i["pred_instances"], i["reference_instances"]), (2, 3))
+        self.assertEqual((i["pred_detections_2d_pooled"], i["reference_detections_2d_pooled"]), (2, 3))
         self.assertAlmostEqual(i["f1_pooled"], 2 * 0.5 * (1 / 3) / (0.5 + 1 / 3))
         self.assertAlmostEqual(i["pq_mean_over_views"], 0.2)
         held = pool_view_metrics([v for v in views if v["split"] == "heldout"])

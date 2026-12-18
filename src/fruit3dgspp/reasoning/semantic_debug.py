@@ -149,8 +149,12 @@ class ViewConsistency:
 
     def add(self, gaussian_ids, cos, weight):
         """One view: ids [n] (unique), class cosines [n, C] of the observations, weights [n] (mass m_ik)."""
+        self.add_prob(gaussian_ids, softmax_rows(np.asarray(cos, dtype=np.float64) / self.tau), weight)
+
+    def add_prob(self, gaussian_ids, p, weight):
+        """One view from per-observation class probabilities p [n, C] (any scoring rule)."""
         ids = np.asarray(gaussian_ids, dtype=np.int64)
-        p = softmax_rows(np.asarray(cos, dtype=np.float64) / self.tau)
+        p = np.asarray(p, dtype=np.float64)
         w = np.asarray(weight, dtype=np.float64)
         a = (np.argmax(p, axis=1) == self.pred[ids]).astype(np.float64)
         m = top2_margin(p)

@@ -48,6 +48,12 @@ CHOICES = {
     ("semantic", "radius_policy"): ("local_spacing",),
     ("semantic", "confidence_policy"): ("multi_view_support",),
     ("instances", "normal_source"): ("pca", "pca_covariance_fallback"),
+    ("semantic_field", "text_pooling"): ("logmeanexp", "mean", "max"),
+    ("semantic_field", "reference", "mode"): ("none", "registered_view", "external_prototypes"),
+    ("semantic_field", "reference", "label_format"): ("indexed_png", "binary_target"),
+    ("semantic_field", "prototypes", "reduce"): ("logmeanexp", "max", "mean"),
+    ("semantic_field", "head", "mode"): ("none", "token", "token_render"),
+    ("object_segmentation", "backend"): ("legacy_cc", "boundary_cc", "graph_cut", "joint"),
     ("instances", "method"): ("connected_components", "hdbscan_spatial", "hdbscan_joint",
                               "boundary_aware_fragments", "ncut", "seeded_microcluster", "hybrid_legacy",
                               "signed_fragment_merge"),
@@ -337,6 +343,122 @@ DEFAULTS = {
         "other_prototypes": 8,        # ... of every other class (the background is multi-modal)
         "kmeans_iters": 100,
     },
+    # Four-class semantic field (reasoning.semantic_classes, command semantic-fit; Phase II / III of the
+    # object-extraction plan). Separate from the binary query and the 3-class debugger; never a default of
+    # any other stage. Class ids: background 0, target_fruit 1, leaf 2, wood 3; prediction unknown -1.
+    "semantic_field": {
+        "fruit_type": "",             # species (required, e.g. lemon); fills "{fruit}" in the prompts
+        "prompts": {                  # encoded verbatim (encode-classes --class-set semantic_field)
+            "target_fruit": ["{fruit}", "{fruit} fruit", "{fruit} growing on a tree"],
+            "leaf": ["plant leaf", "green tree foliage", "leaf surface"],
+            "wood": ["tree trunk", "woody branch", "bark", "twig"],
+            "background": ["background", "wall", "floor", "soil", "plant pot", "support structure"],
+        },
+        "temperature": 0.0,           # class softmax tau; 0 = dino.txt's trained logit scale
+        "text_pooling": "logmeanexp",  # per-class pooling of prompt cosines: logmeanexp | mean | max
+        "pooling_temperature": 0.0,   # log-mean-exp tau_p; 0 = the class temperature
+        "min_views": 2,               # fewer supporting views -> status "low view support" (unknown)
+        "min_margin": 0.05,           # top-2 probability margin below which the status is "ambiguous"
+        "reference": {
+            "mode": "none",           # none (zero-shot) | registered_view | external_prototypes
+            "image_name": "",         # registered view name (registered_view)
+            "image_path": "",
+            "label_path": "",
+            "label_format": "indexed_png",   # indexed_png (4 classes) | binary_target (partial labels)
+            # explicit pixel value -> class map: background / target_fruit / leaf / wood / non_target
+            # (partial: one of background, leaf, wood) / ignore. Every pixel value must be listed.
+            "class_map": [{"value": 0, "class": "background"}, {"value": 1, "class": "target_fruit"},
+                          {"value": 2, "class": "leaf"}, {"value": 3, "class": "wood"},
+                          {"value": 255, "class": "ignore"}],
+            "verified": False,        # true only for checked human annotations
+            "source": "",             # who / what produced the labels (required with a reference)
+        },
+        "prototypes": {
+            "enabled": True,          # reference prototypes (arm P2 subarm; also the head's prior)
+            "min_purity": 0.9,        # a token is a prototype sample when one class covers >= this of it
+            "per_class": 8,           # spherical k-means prototypes per class (fewer with fewer samples)
+            "reduce": "logmeanexp",   # pooling over a class's prototypes: logmeanexp | max | mean
+            "temperature": 0.05,      # prototype softmax / pooling temperature (cosine units)
+            "kmeans_iters": 100,
+        },
+        "head": {
+            "mode": "none",           # none | token (arm P3) | token_render (arm P5, registered reference only)
+            "steps": 300,
+            "lr": 0.01,
+            "lambda_token": 1.0,
+            "lambda_render": 1.0,
+            "lambda_prior": 0.1,
+            "lambda_reg": 0.001,
+            "prior_min_confidence": 0.6,  # prior-preservation Gaussians: max P_prior >= this, not in the reference
+            "prior_batch": 4096,
+            "balance_max_ratio": 10.0,    # bound of the class-imbalance weights
+            "min_known_mass": 0.5,        # eligible pixel: K(p) = sum_i a_i(p) k_i >= this
+            "blocks": 4,                  # reference split into blocks x blocks spatial blocks
+            "val_every": 4,               # every n-th block is a validation block (0 = none)
+            "eval_every": 10,
+            "patience": 5,                # evaluations without improvement before stopping
+        },
+        "view_voting": True,          # per-view class votes of the retained observations
+        "colors": {"background": [150, 150, 150], "target_fruit": [255, 170, 0], "leaf": [40, 170, 60],
+                   "wood": [130, 82, 45], "unknown": [230, 0, 230]},
+    },
+    # Class-agnostic boundary graph (geometry.object_graph) on top of the surface graph ("graph" section).
+    "object_graph": {
+        "build_if_missing": True,     # run build-graph (view evidence included) when <out>/graph is absent
+        "cov_min_rel": 0.05,          # capped covariance: principal std-devs clipped to [min, max] x h_i
+        "cov_max_rel": 1.0,
+        "affinity_weights": {"m": 1.0, "v": 1.0, "rgb": 0.5, "plane": 0.5, "k": 1.0},
+        "min_free_views": 2,          # free-space boundary cue: observed gap in >= this many views
+        "v_boundary_quantile": 0.9,   # DINO-dissimilarity boundary cue threshold (quantile over edges)
+        "kappa_boundary": 0.2,        # concave crease cue: kappa <= -this
+        "m_boundary": 3.0,            # covariance-aware gap cue: d_M >= this
+        "min_hard_cues": 2,           # independent cues needed for a hard boundary
+        "reference_boundary": True,   # registered reference labels add the "ref" cue on reference-visible edges
+    },
+    "object_segmentation": {
+        "backend": "graph_cut",       # legacy_cc | boundary_cc (P6a) | graph_cut (P6b) | joint (P7)
+        "lambda": 1.0,                # Potts weight on the affinity
+        "half_views": 2.0,            # reliability r = n / (n + half_views)
+        "p_floor": 1e-4,
+        "seed_min_prob": 0.7,
+        "seed_min_views": 2,
+        "roi_min_target_prob": 0.2,
+        "roi_hops": 3,
+        "max_sweeps": 5,
+        "ambiguity_margin": 0.05,     # best single-node label change cheaper than this -> unresolved
+        "min_object_gaussians": 30,   # components / objects with fewer Gaussians are unresolved (not dropped)
+        "legacy_k_neighbors": 16,     # legacy_cc graph (semantic-graph settings of the old baseline)
+        "legacy_radius_factor": 3.0,
+    },
+    "objects": {                      # Phase V (reasoning.fruit_objects)
+        "fragment_scale": 0.5,
+        "fragment_min_size": 8,
+        "min_fragment_points": 20,
+        "normal_votes": True,
+        "min_votes": 30,
+        "dedupe_rel": 0.5,
+        "fit_f_scale_rel": 0.05,      # Huber scale of the fits relative to the object size
+        "coverage_angle_deg": 30.0,
+        "min_coverage_sphere": 0.1,
+        # set on SYNTHETIC caps of a 1.25:1 spheroid (1% noise, tests/fruit3dgspp/test_fruit_objects.py):
+        # coverage 0.39 gave a biased ellipsoid that fits better than the truth (not identifiable),
+        # 0.52 recovered the axes within ~2%; no real data was used
+        "min_coverage_ellipsoid": 0.5,
+        "max_condition": 10000.0,
+        "max_axis_rel_std": 0.2,
+        "ellipsoid": True,
+        "residual_scale_rel": 0.1,
+        "outlier_cost": 2.5,
+        "unresolved_factor": 0.4,
+        "lambda_boundary": 1.0,
+        "model_cost": 20.0,
+        "max_sweeps": 5,
+        "max_outer_iters": 10,
+        "free_space_samples": 400,    # inferred-surface samples checked against the rendered map
+        "free_space_tol_rel": 0.05,   # depth tolerance relative to the fitted mean axis
+        "max_free_space_violation": 0.2,
+        "export_views": 4,            # supporting 2D overlays (0 = none)
+    },
     "execution": {
         "seed": 42,
         "device": "cuda",
@@ -433,6 +555,29 @@ def validate(cfg):
             or vp["kmeans_iters"] < 1 or any(isinstance(v, bool) or not isinstance(v, int) for v in vp["ignore_values"]):
         raise ValueError("visual_prompt: min_purity in (0, 1], prototype counts and kmeans_iters >= 1, "
                          "ignore_values integers")
+    sf = cfg["semantic_field"]
+    if set(sf["prompts"]) != {"background", "target_fruit", "leaf", "wood"} or any(
+            not isinstance(v, list) or not v or not all(isinstance(t, str) and t.strip() for t in v)
+            for v in sf["prompts"].values()):
+        raise ValueError("semantic_field.prompts must give non-empty prompt lists for exactly background, "
+                         "target_fruit, leaf, wood")
+    ref = sf["reference"]
+    from fruit3dgspp.features.reference_labels import label_sets_from_map
+    _, sets, names = label_sets_from_map(ref["class_map"])        # always validated, used or not
+    if ref["mode"] != "none":
+        if ref["label_format"] == "binary_target" and set(names) - {"target_fruit", "non_target"}:
+            raise ValueError("reference.label_format binary_target maps only target_fruit / non_target / ignore")
+        if not ref["source"].strip():
+            raise ValueError("semantic_field.reference.source must say who / what produced the labels")
+    if sf["head"]["mode"] == "token_render" and ref["mode"] != "registered_view":
+        raise ValueError("semantic_field.head.mode token_render needs a registered_view reference "
+                         "(an external image never enters a rendered loss)")
+    if sf["head"]["mode"] != "none" and ref["mode"] == "none":
+        raise ValueError("semantic_field.head needs a reference (mode registered_view or external_prototypes)")
+    if sf["temperature"] < 0 or sf["pooling_temperature"] < 0 or sf["prototypes"]["temperature"] <= 0:
+        raise ValueError("semantic_field temperatures must be >= 0 (prototype temperature > 0)")
+    if set(cfg["object_graph"]["affinity_weights"]) - {"m", "v", "rgb", "plane", "k"}:
+        raise ValueError("object_graph.affinity_weights keys must be among m, v, rgb, plane, k")
     if cfg["features"]["compression"] == "pca" and cfg["features"]["compression_dim"] < 1:
         raise ValueError("features.compression_dim must be >= 1 for PCA")
     return cfg
