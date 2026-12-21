@@ -89,14 +89,22 @@ def record_stage(out, name, entry):
 
 
 def make_logger(out, stage):
-    """print + append to <out>/logs/<stage>.log."""
+    """print + append to <out>/logs/<stage>.log.
+
+    The returned log(msg) also has log.file(msg): append to the log file only (per-item detail lines that
+    would break the progress bars on the terminal; the bar shows a live summary instead) and log.path.
+    """
     os.makedirs(os.path.join(out, "logs"), exist_ok=True)
     path = os.path.join(out, "logs", stage.replace("/", "__") + ".log")
 
-    def log(msg):
-        print(msg)
+    def to_file(msg):
         with open(path, "a") as f:
             f.write("{} {}\n".format(time.strftime("%H:%M:%S"), msg))
+
+    def log(msg):
+        print(msg, flush=True)
+        to_file(msg)
+    log.file, log.path = to_file, path
     return log
 
 
@@ -435,6 +443,7 @@ def stage_lift(dataset, geometry, out, cfg, resume=False):
     """
     from fruit3dgspp.features.lifting import lift_scene
     from fruit3dgspp.io import lifted_paths, write_lifted_field
+    from fruit3dgspp.progress import phase
     log = make_logger(out, "lift")
     with _Stage(cfg) as entry:
         spaces = available_spaces(out)
@@ -456,7 +465,8 @@ def stage_lift(dataset, geometry, out, cfg, resume=False):
                         continue
                 fld = lift_scene(cams, gaussians, out, space, cfg, g_hash, c_hash, log=log)
                 fld.meta["lifting_config"] = cfg["lifting"]
-                write_lifted_field(out, fld)
+                with phase("[lift] {} write {}".format(space, lifted_paths(out, space)[0]), log):
+                    write_lifted_field(out, fld)
                 results[space] = {"valid": int(fld.valid.sum()), "num_gaussians": int(len(fld.valid)),
                                   "median_support_valid": float(np.median(fld.support[fld.valid])) if fld.valid.any() else None,
                                   "median_views_valid": float(np.median(fld.n_views[fld.valid])) if fld.valid.any() else None,
@@ -557,12 +567,18 @@ def stage_build_graph(dataset, geometry, out, cfg):
     log = make_logger(out, "build_graph")
     with _Stage(cfg) as entry, _audit(cfg) as hits:
         scene, gaussians, cams, g_hash, c_hash = _load_geometry(dataset, geometry, cfg, entry=entry)
-        fld = read_lifted_field(out, VISUAL_SPACE_ID, g_hash, c_hash)
+        from fruit3dgspp.progress import phase
+        fld = read_lifted_field(out, VISUAL_SPACE_ID, g_hash, c_hash, mmap=True)   # [N, D] read on access
         geo = scene_geometry_arrays(gaussians)
         t0 = time.time()
-        g = build_surface_graph(geo["means"], geo["color"], fld.valid, cfg["graph"])
+        with phase("[graph] mutual kNN surface graph on {} supported of {} Gaussians".format(
+                int(fld.valid.sum()), len(fld.valid)), log):
+            g = build_surface_graph(geo["means"], geo["color"], fld.valid, cfg["graph"])
+        log("[graph] {} edges, median degree {}, median spacing {:.4g}".format(
+            g["diagnostics"]["edges"], g["diagnostics"]["median_degree"], g["diagnostics"]["median_spacing"] or 0))
         from fruit3dgspp.features.field_access import pair_cosine
-        g["v"] = 1.0 - pair_cosine(fld.features, g["i"], g["j"])
+        with phase("[graph] DINO edge cosines ({} edges)".format(len(g["i"])), log):
+            g["v"] = 1.0 - pair_cosine(fld.features, g["i"], g["j"])
         g["v_valid"] = fld.valid[g["i"]] & fld.valid[g["j"]]
         g["means"] = geo["means"]
         g["node_valid"] = fld.valid
@@ -580,7 +596,8 @@ def stage_build_graph(dataset, geometry, out, cfg):
                     edges_with_shared_front_view=int((g["shared_front"] >= 1).sum()),
                     edges_resolved_in_any_view=int((g["resolved"] >= 1).sum()))
         os.makedirs(graph_dir(out), exist_ok=True)
-        np.savez(os.path.join(graph_dir(out), "surface_graph.npz"), **{k: v for k, v in g.items()})
+        with phase("[graph] write {}".format(graph_dir(out)), log):
+            np.savez(os.path.join(graph_dir(out), "surface_graph.npz"), **{k: v for k, v in g.items()})
         write_json(os.path.join(graph_dir(out), "surface_graph.json"),
                    {"geometry_hash": g_hash, "camera_hash": c_hash, "visual_space": VISUAL_SPACE_ID,
                     "config": cfg["graph"], "diagnostics": diag})

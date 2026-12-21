@@ -34,7 +34,7 @@ def observation_dir(run_dir, space_id):
     return os.path.join(run_dir, "observations", safe_space_dir(space_id))
 
 
-def view_records(contrib, token_features, min_mass, device="cuda", chunk_bytes=256 << 20):
+def view_records(contrib, token_features, min_mass, device="cuda", chunk_bytes=256 << 20, gpu_rows_bytes=1 << 30):
     """Observation records of one view from its sparse contributions.
 
     Args:
@@ -43,6 +43,9 @@ def view_records(contrib, token_features, min_mass, device="cuda", chunk_bytes=2
         min_mass: retain observations with m_ik >= min_mass.
         chunk_bytes: bound of the [chunk, D] float32 gather temporary (the
             entry count of a view times D can reach many GB).
+        gpu_rows_bytes: bound of the per-chunk [rows, D] GPU sums: Gaussians are processed in blocks of
+            consecutive ids, each with only its own entries on the GPU (a view of a 3 M Gaussian scene has
+            ~1 M observed Gaussians = 4 GB of [n, D] float32 per buffer).
 
     Returns:
         dict gaussian [n] int64, mass [n], resp [n], norm [n] float32,
@@ -50,6 +53,7 @@ def view_records(contrib, token_features, min_mass, device="cuda", chunk_bytes=2
         of every Gaussian with m_ik > 0 (for the aggregate check).
     """
     import torch
+    from fruit3dgspp.features.patch_contributions import weighted_row_sum
     D = token_features.shape[-1]
     F = torch.nn.functional.normalize(torch.from_numpy(
         np.asarray(token_features, dtype=np.float32).reshape(-1, D)).to(device), dim=1)
@@ -60,18 +64,28 @@ def view_records(contrib, token_features, min_mass, device="cuda", chunk_bytes=2
     b = contrib["b"][contrib["token"]]
     resp = np.bincount(inv, weights=v * (v / np.maximum(b, 1e-300)), minlength=ids.size) / np.maximum(mass, 1e-300)
     keep = mass >= min_mass
-    inv_t = torch.from_numpy(inv).to(device)
-    q_t = torch.from_numpy(contrib["token"]).long().to(device)
-    v_t = torch.from_numpy(contrib["value"]).to(device)
-    from fruit3dgspp.features.patch_contributions import weighted_row_sum
-    S = weighted_row_sum(ids.size, inv_t, v_t, F, q_t, chunk_bytes)   # bounded [chunk, D] temporaries
-    S = S[torch.from_numpy(np.nonzero(keep)[0]).to(device)]
-    norm = S.norm(dim=1)
-    unit = S / norm.clamp(min=1e-30)[:, None]
+    kept = np.nonzero(keep)[0]
+    order = np.argsort(inv, kind="stable")                   # entries grouped by Gaussian, original order kept
+    bounds = np.searchsorted(inv[order], np.arange(ids.size + 1))
+    unit = np.empty((kept.size, D), np.float32)
+    norm = np.empty(kept.size, np.float32)
+    rows = max(1, int(gpu_rows_bytes) // (4 * D * 3))       # S, unit and one temporary per block
+    for s in range(0, kept.size, rows):
+        kk = kept[s:s + rows]
+        a, e = int(kk[0]), int(kk[-1]) + 1                   # block of consecutive Gaussian indices
+        sel = order[bounds[a]:bounds[e]]
+        S = weighted_row_sum(e - a, torch.from_numpy(inv[sel] - a).to(device),
+                             torch.from_numpy(contrib["value"][sel]).to(device), F,
+                             torch.from_numpy(contrib["token"][sel]).long().to(device), chunk_bytes)
+        S = S[torch.from_numpy(kk - a).to(device)]
+        n = S.norm(dim=1)
+        unit[s:s + len(kk)] = (S / n.clamp(min=1e-30)[:, None]).cpu().numpy()
+        norm[s:s + len(kk)] = n.cpu().numpy()
+        del S, n
     mk = mass[keep]
     return {"gaussian": ids[keep], "mass": mk.astype(np.float32), "resp": resp[keep].astype(np.float32),
-            "norm": (norm.cpu().numpy() / mk).astype(np.float32),        # ||v_ik|| = ||S_ik|| / m_ik
-            "features": unit.cpu().numpy(), "all_ids": ids, "all_mass": mass}
+            "norm": (norm / mk).astype(np.float32),        # ||v_ik|| = ||S_ik|| / m_ik
+            "features": unit, "all_ids": ids, "all_mass": mass}
 
 
 def write_view(obs_dir, k, contrib, rec):

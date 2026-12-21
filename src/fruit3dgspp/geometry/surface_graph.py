@@ -241,7 +241,9 @@ def view_boundary_evidence(cameras, gaussians, i, j, h, cfg_graph, pipe=None, lo
     ht = torch.from_numpy(np.nan_to_num(h, nan=0.0)).float().cuda()
     tol, acc_min = float(g["depth_tol"]), float(g["acc_min"])
     ts = torch.linspace(0.0, 1.0, int(g["samples"]) + 2, device="cuda")[1:-1]
-    for k, cam in enumerate(cameras):
+    from fruit3dgspp.progress import memory_note, progress
+    bar = progress(cameras, "[graph] multi-view edge evidence ({} edges)".format(E), unit="view")
+    for k, cam in enumerate(bar):
         front, px, py, z, lookup = front_visibility(cam, gaussians, pipe, ht, tol, acc_min)
         for s in range(0, E, 2_000_000):
             ii, jj = it[s:s + 2_000_000], jt[s:s + 2_000_000]
@@ -273,6 +275,8 @@ def view_boundary_evidence(cameras, gaussians, i, j, h, cfg_graph, pipe=None, lo
             out["continuous"][sl] += is_cont.cpu().numpy().astype(np.int16)
             out["occluded"][sl] += is_occ.cpu().numpy().astype(np.int16)
             out["resolved"][sl] += (n_ev >= ms).cpu().numpy().astype(np.int16)
-        log("[graph] view {}/{} {}: front-visible {}".format(k + 1, len(cameras), cam.image_name,
-                                                            int(front.sum().item())))
+        bar.set_postfix_str("front-visible {} | edges resolved >=1 view {} | {}".format(
+            int(front.sum().item()), int((out["resolved"] > 0).sum()), memory_note()))
+    log("[graph] evidence: edges continuous in >=1 view {}, free space in >=2 views {}, never resolved {}".format(
+        int((out["continuous"] > 0).sum()), int((out["free"] >= 2).sum()), int((out["resolved"] == 0).sum())))
     return out

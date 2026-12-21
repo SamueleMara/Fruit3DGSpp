@@ -116,14 +116,18 @@ def variant_name(cfg):
     return base
 
 
-def load_field_view(run_dir, space_id, geometry_hash, camera_hash, cfg):
-    """FieldView of the configured variant (direct / optimised, full / PCA)."""
+def load_field_view(run_dir, space_id, geometry_hash, camera_hash, cfg, mmap=False):
+    """FieldView of the configured variant (direct / optimised, full / PCA).
+
+    mmap: full fields map their [N, D] features read-only (io.read_lifted_field) instead of loading them;
+    every FieldView operation reads rows in chunks, so memory stays bounded for large scenes.
+    """
     from fruit3dgspp.io import read_compressed_field, read_lifted_field
     v = variant_name(cfg)
     if cfg["features"]["compression"] == "pca":
         model, Z, fld, meta = read_compressed_field(run_dir, space_id, v, geometry_hash, camera_hash)
         return FieldView(space_id, fld.valid, fld.support, fld.n_views, fld.dispersion, meta, model=model, latents=Z,
                          best_view=fld.best_view)
-    fld = read_lifted_field(run_dir, space_id, geometry_hash, camera_hash, variant=v)
+    fld = read_lifted_field(run_dir, space_id, geometry_hash, camera_hash, variant=v, mmap=mmap)
     return FieldView(space_id, fld.valid, fld.support, fld.n_views, fld.dispersion, fld.meta, features=fld.features,
                      best_view=fld.best_view)

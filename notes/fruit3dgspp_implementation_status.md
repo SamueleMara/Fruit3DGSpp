@@ -839,3 +839,149 @@ $PYL run_fruit3dgspp.py evaluate-3d --config $CFG --out $OUT --object-id latest 
 M4 (one-shot field) needs a four-class reference, which does not exist: record BLOCKED, or run the partial binary
 reference of (f) as a separate unverified diagnostic; the same proposal cache is reused (`--region-id latest`
 picks a complete cache covering that field's feature views).
+
+## 2026-12-18 — Competitive region growing from MCM cores (backend `mcm_grow`, uncommitted)
+Spec: `Fruit3DGSpp_CODEX_Competitive_Region_Growing.md`. Motivation (measured on the real lemons, M1
+obj_mcm_3e40d44e8d): the user judged objects 1 and 2 partial and object 0 right. Unassigned fruit Gaussians
+next to the objects mostly had the correct winner cluster but were outvoted by nonfruit mass coming from
+views where they are hidden behind the visible surface.
+- `reasoning/seeded_region_growth.py` (new), `object_extraction.py` (`elif backend == "mcm_grow"`,
+  `_grow_payload`), `config.py` (`region_growth` section + validator; backend `mcm_grow`),
+  `run_fruit3dgspp.py` (`--seed-object-id`, accepts `latest` = newest mcm extraction of --semantic-id),
+  `configs/fruit3dgspp/region_growth.yaml` (= mcm.yaml + backend mcm_grow + region_growth section).
+- Parent: one finished mcm extraction, verified (backend, semantic id, geometry / camera hash, row count,
+  votes vs labels, object ids / sizes, object_to_cluster); its accepted members are immutable cores. Its five
+  consumed files are sha256-logged (`parent_files_opened`) and enter the input digest. A non-mcm parent and
+  known-nonfruit cores are refused. Both real lemon parents (obj_mcm_3e40d44e8d, obj_mcm_ef5dbe70c5) pass the
+  validator (read-only check, no extraction run).
+- Graph: the stored build-graph edges restricted to eligible nodes (valid, finite P, class target), never
+  rebuilt. Edge cost L = mean of the enabled, available cues (relative gap, DINO v, capped-covariance d_M,
+  plane) + weak-boundary penalty. A missing cue is omitted, never treated as favourable. a = exp(-L);
+  traversable if relative gap <= 1.2 and a >= 0.15. Status-2 edges are vetoes when respect_boundaries.
+- local: synchronous frontier competition (best_two). geodesic: per-label Dijkstra (SciPy) with step cost
+  max(d, 0.05)(1 + L), budget D_max 30. It may not transit other labels' cores, and it blocks nodes with a hard
+  edge to the label's cores. J = cost / D_max + optional prototype term + optional MCM prior. Ties within the
+  margin stay unresolved. After growth, ownership pruning removes islands not connected to their own core and
+  endpoints of intra-label hard edges.
+- Reason codes 7-15 added (0-6 keep the parent meanings; parent reason kept in growth/labels.npz). Outputs:
+  growth/manifest.json, labels.npz, graph_edges.npz, candidates.json, roi_growth.ply, candidates.ply.
+  RG6 discovery only reports candidates (never counted); promote_seedless and shape_refinement are refused
+  (not implemented).
+- Tests: `test_seeded_region_growth.py` (13 CPU tests: edge model, tiny-core growth without leaf leaks,
+  touching fruits with a hard cut, symmetric tie unresolved, path budget, geodesic costs / predecessors /
+  bottleneck vs a SciPy reference, no transit through another core, island pruning, determinism under edge
+  order, prototypes, MCM prior neutrality, seedless candidates, parent validation). GPU fixture arm in
+  `test_mcm_extraction.py`. Full suite 268 OK (2 skipped), legacy 74 OK.
+- Synthetic GPU fixture (synthetic, not evidence about real data), parent M2 coverage 0.54 / 0.57 / 0.99:
+  geodesic 0.866 / 0.876 / 0.994, pure; geodesic + prototype + MCM prior 0.88 / 0.882 / 0.994, pure.
+  local 0.994 on the isolated fruit, but it MIXES the touching pair: 2 + 3 Gaussians cross. The pair has 263
+  contact edges and none is hard (status 2); 47 of them are traversable with same-body affinities, so the
+  local max-edge rule cannot separate it. Measured and printed, not asserted (local is the comparator).
+- Real lemons: NOT RUN. No real result exists for mcm_grow yet.
+
+## 2026-12-18 — Progress / interpretability and bounded memory for tree-scale scenes (uncommitted)
+Motivation: tree_01 (3,150,232 Gaussians, 344 views, DINOv3 1024-d; 8 GB GPU, 62 GB RAM).
+- `progress.py`: shared `progress` (tqdm with live postfixes), `phase` (start / done / FAILED with elapsed
+  time, RAM current + peak, GPU current + peak) and `memory_note`. `make_logger` gained `log.file` (file-only
+  detail lines, so per-view lines do not break the bars).
+- Progress bars with live numbers: extract (encoded / cached), lift (support per view, covered Gaussians,
+  memory), build-graph (multi-view evidence), semantic-fit (view votes), propose-regions (proposals per view),
+  object-extract mcm (regions per view, association view pairs), free-space / visibility, and mcm_grow
+  (geodesic searches). Phase summaries: classes, edge counts, boundary status, association edge statuses,
+  decision, per-object growth.
+- Memory fixes. Before / after numbers are allocation sizes at tree_01 scale, computed from the array shapes;
+  they are not profiled runs.
+  - lift: before, the accumulator (12.9 GB) plus a per-view [n, 1024] copy (astype), the fancy-index
+    temporaries, a second [N, D] in finalize and a full [N, D] temporary in np.linalg.norm: well over 26 GB.
+    After: channel chunks go straight into the accumulator (lift_view sink), adds in row chunks, finalize
+    normalises in place in row chunks, and write_lifted_field writes without astype copies.
+  - Lifted field read through a read-only memory map of the uncompressed npz member (io.npz_member_memmap;
+    zip64 checked on a 4.8 GB member) in semantic-fit, build-graph and object-extract. Before, these loaded
+    12.9 GB each. The legacy query / instances paths are unchanged (mmap is opt-in).
+  - semantic-fit view votes: view_records builds per-view features in Gaussian blocks of at most 1 GB on the
+    GPU (before: [n_view, 1024] buffers on the 8 GB GPU); scoring in 200k-row chunks.
+  - mcm: no [V, N] arrays (each float64 one was 8.7 GB at 344 x 3.15 M). ViewContributions keeps sparse
+    per-view z (float32, support only) spilled to <out>/.mcm_contributions_* (deleted afterwards). Regions are
+    turned into CSR blocks as each view is rendered, so the raw signatures are dropped. M holds target rows
+    only. Association runs on the columns that target regions touch. Votes stream view by view.
+  - mcm_grow geodesic: per-component edge and node ranges plus core-adjacent hard edges are precomputed once
+    (before: a full-graph scan per component and per label).
+- Unchanged results. Scratch comparisons of the old vs new code, exact equality:
+  - mcm association + votes: 48 random cases, both observability modes, dense and streamed + spilled.
+  - geodesic_candidates: 80 random graphs.
+  - GPU synthetic fixture reproduces M2 / M1 / M3 / joint / mcm_grow coverage exactly.
+  New tests: bounded lift accumulation and in-place finalize (bit-identical); lift_view sink (two renderer
+  calls differ by ~2e-6 relative, since atomic adds in the transpose are not reproducible, hence a
+  tolerance); npz memory map (read-only, compressed fallback); view_records blocks; streamed vs dense MCM.
+  Suite 272 OK (2 skipped), legacy 74 OK.
+- Not measured: actual tree_01 peak memory, time per stage, and SAM / MCM nnz on tree_01. The run will show
+  them in the phase lines.
+
+## 2026-12-18 — Default light 3DGS exports (uncommitted)
+Every object-extract (any backend) now also writes `objects/<id>/fruit_only.ply` (final class target_fruit:
+object members + unassigned known fruit) and `foreground_only.ply` (target_fruit, leaf, wood). Both hold the
+checkpoint's own vertex records, original 3DGS properties only, in checkpoint order, so they load in any 3DGS
+viewer. Background and unknown (-1) are excluded. `export.write_gaussian_subsets`; paths, counts and
+definitions are in objects.json `gaussian_subsets`. No config key was added, so artifact ids are unchanged.
+Tests: export round trip and the GPU fixture. Suite 273 OK (2 skipped), legacy 74 OK.
+
+Note 2026-12-18: the lemons run folder moved to /home/samuelemara/Fruit3DGSpp/results/lemons/semdebug_clean
+(earlier entries cite ~/Fruit3DGS/results/lemons/...). Artifact ids are unchanged: input digests hash file
+contents, not paths. Absolute paths inside the old records (objects.json fruit_ply, manifest.json) still name
+the old folder; they are records only. Checked read-only at the new location: viewer, `latest` resolution and
+mcm_grow parent validation. Lemon geometry is /home/samuelemara/Fruit3DGSpp/output/lemons_rgbonly.
+
+## 2026-12-19: six indoor datasets checked; multi-species targets; MCM part-proposal failures
+
+Real runs (results/<scene>/semdebug_clean, geometry output/<scene>_rgbonly, clean RGB training).
+I inspected the panels and compared against the loopmap Grounded-SAM masks, which are another model's
+output, NOT ground truth. Fruit counts come from looking at the images.
+
+- 2D zero-shot semantics are sound on apricot / avocado / mango / peach. Fruit share of non-mask
+  tokens is 0.5–1.7%, AUC 0.95–0.996.
+- multifruit2/3 stopped after extract: `--fruit-type fruit` is refused by design (generic prompt).
+  Fixed by multi-species targets: `semantic_field.fruit_type` accepts `lemon,apricot,peach` (or a YAML
+  list).
+  - `fill_prompts` fills every `{fruit}` template once per species.
+  - `family_index` gives one prompt group per species. `text_probabilities` pools within a group and
+    takes the best group, so a token of one species is not penalised by tau·log(J/J_match) for the
+    other species' prompts.
+  - One species is bit-identical to before (test), so existing semantic ids are unchanged.
+  - Semantic id slug: `species_slug` (`lemon-apricot-peach`); `semantic.json` records `fruit_species`.
+  - 2D check (dino.txt text encoded in a scratch folder): multifruit2 (lemon, apricot, peach) finds
+    99.6% of mask tokens, with 3.6% of non-mask tokens called fruit. That is about the union of the
+    single-species runs (1.0 / 1.3 / 2.3%), mostly over-exposed wall/ceiling.
+  - multifruit3 (mango, avocado): 88% of mask tokens found, 1.3% of non-mask.
+- Split fruits (peach 1 fruit → 2 objects, mango upper fruit → 2 objects, avocado 1 → 6):
+  - The fake fruits are tied with strings and SAM cuts them along the string.
+  - With `mcm.local_merge=false` (used in the run commands, copied from the lemons M1 parent) the two
+    halves associate consistently across views. They are co-observed with no overlap, so they get a
+    `cannot_link` and become two objects.
+  - With the default `local_merge=true` (scratch reruns, results not kept): peach 1 object,
+    apricot 2/2, mango 1 of 2, avocado 4 objects for 1 fruit (one far from the tree).
+- Lower mango lost even with local merge:
+  - A partly occluded piece of the same mango (views 4 / 12, own cluster) has a `cannot_link` to the
+    view-1 region. The evidence is thin: c_a = 0.20, exactly min_common_fraction.
+  - `composite_regions` then marks every region of the mango's cluster ambiguous, so it gets no votes.
+  - Not fixed (rule change pending a decision).
+- Avocado: dark, mostly under the canopy, little fruit-class coverage. Local merge folds it into the
+  leaf region in some views. Not fixed.
+- Two growth ids for one apricot input (a7ad09cfbe / ac9f84dc90) come from rerunning the parent under
+  the same id. The renderer transpose is not bit-reproducible (~1e-9 differences), so the parent file
+  hashes, and with them the child id, change. The results were identical.
+
+## 2026-12-19: `semantic_field.feature_scale` (semantic-fit on the tiled high-res token field)
+
+- Before: semantic-fit always scored the global (scale 1, 16 px tokens) field; `features.scales` > 1 were extracted and lifted but unused by the four-class field.
+- New key `semantic_field.feature_scale` (default 1, must be in `features.scales`, zero-shot only). With s > 1 semantic-fit scores the `.local<s>` lifted field with the same text vectors (one frozen token space); `semantic.json` records that `space_id`, so MCM view evidence reads the same maps and `mcm_grow` loads that field. A default of 1 is left out of the semantic digest: existing ids are unchanged.
+- Tests: `test_zero_shot_on_a_finer_feature_scale` (synthetic: a swapped `.local2` field decides the classes), `test_feature_scale_must_be_extracted_and_zero_shot`; suite 277 OK (2 skipped). Not yet run on real data.
+- Planned real run: tree01, new clean geometry `output/tree01_rgbonly`, `features.scales=[1,4]`, `feature_scale=4`, OUT `/media/samuelemara/Extreme SSD/Fruit3DGSpp_results/tree01_hires`. Prior 4-view diagnostic (Grounded-SAM masks as a reference, not GT): non-mask tokens called apple 64% (s1) -> 32% (s4), AUC 0.935 -> 0.915: expect fewer false apples, not a solved scene.
+
+## 2026-12-20/21: tree01 high-res run failures (drive drop, then OOM in MCM association) and fixes
+
+- 2026-12-20 04:23: the USB results SSD disconnected during the second semantic-fit (kernel: `usb 3-6: USB disconnect`, I/O errors, `lost async page write`). Files written at 04:19 were left 0 bytes (manifest.json, timing.json, provenance/file_sha256.json, a semantic.json). Both lifted fields passed a full zip CRC check. Fix: `io.write_json` is now atomic (temp file + fsync + rename); test `test_write_json_is_atomic`. The SSD dropped 4 times between 2026-12-18 and 2026-12-20, always on port 3-6 at USB 2 speed.
+- Semantic fields of the rerun (real, tree01, zero-shot apple, no reference to judge accuracy): 16 px `sem_zeroshot_apple_e4f93e9621` target_fruit 1,513,218 Gaussians; 4 px `sem_zeroshot_apple_e943c6acfa` target_fruit 620,515 (of 3,120,429).
+- 2026-12-21 05:26: object-extract (mcm) was OOM-killed (44.5 GB anon RSS) in cross-view association: 144,561 regions, 48,427 confident target regions (~141 / view, ~59k view pairs). `pair_cues` looped over every cross-view region pair in Python and stored every cannot-link as Python floats; `constrained_union_find` / `composite_regions` held them in Python sets.
+- Fix (same decisions): `_pair_block` classifies all pairs of a view pair with numpy (rule order of `_classify_pair`); cannot-links are kept only inside connected components of the positive-edge graph (a merge, a composite flag or a transitive violation can only involve such pairs; the dropped count is reported as `cannot_links_between_components`); union-find uses a CSR cannot-link adjacency. The only numeric difference: region-descriptor cosines come from a float32 matrix product, <= ~1e-7 from per-pair `np.dot`.
+- Tests: the pre-fix implementation is kept verbatim in `tests/fruit3dgspp/_mcm_reference.py`; `VectorisedAssociationTests` checks equal clusters / ambiguity / composites / edge statuses on 12 random synthetic scenes (kept and dropped cannot-links, blocked edges and composites all occur) and the union-find on 30 random graphs. Suite 280 OK (2 skipped).
+- Synthetic benchmark (scratch, not a result): 30 views x 150 target regions, chained worst case (identical descriptors, merged regions): 14 s, 0.6 GB peak, 2.6M cannot-links of which 122k kept. Extrapolated to tree01's view pairs: ~0.5 h. The real run is still pending.

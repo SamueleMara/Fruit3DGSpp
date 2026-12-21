@@ -109,13 +109,18 @@ def extract_dataset(dataset, run_dir, cfg, images_subdir="images", resume=True, 
         if language is not None:
             expected.append(language_space_id(cfg["features"]["language_patch_source"], s))
     expected = list(dict.fromkeys(expected))   # backbone language space == visual space
+    from fruit3dgspp.progress import memory_note, progress
+    log("[extract] {} images, scales {}, spaces {}, cache dtype {}{}".format(
+        len(images), scales, expected, cache_dtype, " (resume: cached images are skipped)" if resume else ""))
     skipped = 0
     maps = []
-    for k, (name, path) in enumerate(images):
+    bar = progress(images, "[extract] encode", unit="img")
+    for k, (name, path) in enumerate(bar):
         img_hash = sha256_file(path)
         if resume and all(_cached(run_dir, sp, name, img_hash, dict(preprocessing, scale=space_scale(sp)[1]))
                           for sp in expected):
             skipped += 1
+            bar.set_postfix_str("encoded {} | cached {}".format(k + 1 - skipped, skipped))
             continue
         rgb = _load_rgb(path)
         for s in scales:      # one image at a time, one scale at a time (streamed, nothing kept)
@@ -134,6 +139,7 @@ def extract_dataset(dataset, run_dir, cfg, images_subdir="images", resume=True, 
                 log("[extract] {} scale {}: {} -> {}".format(name, s, rgb.shape, ", ".join(
                     "{} {}".format(m.space_id, m.features.shape) for m in maps)))
             del maps
+        bar.set_postfix_str("encoded {} | cached {} | {}".format(k + 1 - skipped, skipped, memory_note()))
     status["visual"] = "DONE"
     status["resumed_images_skipped"] = skipped
     status["timing"] = {"seconds": time.time() - t0,
@@ -147,6 +153,10 @@ def extract_dataset(dataset, run_dir, cfg, images_subdir="images", resume=True, 
                     "preprocessing": dict(preprocessing, scale=space_scale(sp)[1]),
                     "dataset": os.path.abspath(dataset)})
     status["spaces"] = spaces
+    enc = len(images) - skipped
+    log("[extract] done: {} encoded, {} already cached, {:.1f}s ({:.2f}s / encoded image) | spaces {}".format(
+        enc, skipped, status["timing"]["seconds"], status["timing"]["seconds"] / max(enc, 1),
+        {sp: "{}-d {}".format(v["dim"], v["dtype"]) for sp, v in spaces.items()}))
 
     if language is not None:
         status["text_encoder"] = "available"

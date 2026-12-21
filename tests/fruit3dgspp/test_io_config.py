@@ -53,6 +53,18 @@ class CacheAndHashTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
+    def test_write_json_is_atomic(self):
+        """A failed write leaves the previous document intact (no truncated / 0-byte JSON)."""
+        from fruit3dgspp.io import read_json, write_json
+        p = os.path.join(self.tmp, "sub", "manifest.json")
+        write_json(p, {"stages": {"a": 1}})
+        with self.assertRaises(TypeError):
+            write_json(p, {"bad": object()})            # serialisation fails half-way
+        self.assertEqual(read_json(p), {"stages": {"a": 1}})
+        write_json(p, {"stages": {"b": 2}})
+        self.assertEqual(read_json(p), {"stages": {"b": 2}})
+        self.assertFalse(os.path.exists(p + ".tmp"))
+
     def test_feature_cache_round_trip_and_space_check(self):
         g = make_grid_transform(40, 60, 16, fit="pad")
         f = np.random.default_rng(0).normal(size=(g.grid_h, g.grid_w, 8)).astype(np.float32)
@@ -120,6 +132,38 @@ class MaskAuditTests(unittest.TestCase):
             pass
         self.assertIs(builtins.open, before)
 
+
+
+class LiftedFieldMmapTests(unittest.TestCase):
+
+    def test_mmap_read_equals_full_read_and_is_read_only(self):
+        """read_lifted_field(mmap=True) maps the [N, D] arrays of the uncompressed archive: same values,
+        read-only; a compressed archive falls back to a full read (synthetic field)."""
+        from fruit3dgspp.contracts import GaussianFeatureField
+        from fruit3dgspp.io import lifted_paths, npz_member_memmap, read_lifted_field, write_lifted_field
+        d = tempfile.mkdtemp()
+        try:
+            rng = np.random.default_rng(0)
+            N, D = 257, 33
+            F = rng.normal(size=(N, D)).astype(np.float32)
+            fld = GaussianFeatureField(F, rng.random(N).astype(np.float32), np.ones(N, np.int32),
+                                       np.zeros(N, np.float32), rng.random(N) > 0.3, "space/x", "g", "c",
+                                       view_balanced=F[::-1].copy(), best_view=np.arange(N, dtype=np.int32))
+            write_lifted_field(d, fld)
+            a = read_lifted_field(d, "space/x", "g", "c")
+            b = read_lifted_field(d, "space/x", "g", "c", mmap=True)
+            self.assertIsInstance(b.features, np.memmap)
+            for k in ("features", "view_balanced", "support", "valid", "best_view"):
+                np.testing.assert_array_equal(np.asarray(getattr(b, k)), getattr(a, k), k)
+            with self.assertRaises(ValueError):
+                b.features[0, 0] = 1.0                                        # read-only mapping
+            npz = lifted_paths(d, "space/x")[0]
+            np.savez_compressed(npz, **{k: np.load(npz)[k] for k in np.load(npz).files})
+            self.assertIsNone(npz_member_memmap(npz, "features"))
+            c = read_lifted_field(d, "space/x", "g", "c", mmap=True)            # falls back to a full read
+            np.testing.assert_array_equal(c.features, F)
+        finally:
+            shutil.rmtree(d)
 
 if __name__ == "__main__":
     unittest.main()

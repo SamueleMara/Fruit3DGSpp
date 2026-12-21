@@ -96,6 +96,118 @@ def observed_views(Z, fmin):
     return (omega >= fmin) & (Z > 0)
 
 
+class ViewContributions(object):
+    """Per-view total compositing weight z_v and observability of V views x N Gaussians, without [V, N] arrays.
+
+    Each view keeps only its support (z_v > 0 after the float32 cast the dense array used): sorted ids and
+    float32 z, optionally spilled to `spill_dir` as .npy files read back memory-mapped (a 344-view,
+    3 M Gaussian scene holds hundreds of millions of entries). zmax [N] float32 = max_v z_v.
+    Observability: with fmin given (mcm.observability contribution) VIS_v(i) = z_vi / zmax_i >= fmin and
+    z_vi > 0, evaluated in float64 exactly as observed_views; with fmin None the views are explicit (the
+    front_depth render, or a dense VIS in tests) and stored as sorted id lists.
+    Every lookup returns the values the dense [V, N] arrays held, so association and voting are unchanged.
+    """
+
+    def __init__(self, N, fmin=None, spill_dir=None):
+        self.N, self.fmin, self.spill_dir = int(N), fmin, spill_dir
+        self.zmax = np.zeros(self.N, np.float32)
+        self._z, self._vis = [], []
+        self._idt = np.int32 if self.N < 2 ** 31 else np.int64
+
+    @classmethod
+    def from_dense(cls, Z, VIS):
+        """Explicit container of dense Z [V, N] (any float; stored float32) and VIS [V, N] bool."""
+        Z = np.asarray(Z)
+        vc = cls(Z.shape[1])
+        for v in range(Z.shape[0]):
+            vc.add_view(Z[v], VIS[v])
+        return vc
+
+    @property
+    def V(self):
+        return len(self._z)
+
+    def _keep(self, name, arr):
+        if self.spill_dir is None:
+            return arr
+        path = os.path.join(self.spill_dir, "{}_{:05d}.npy".format(name, self.V))
+        np.save(path, arr)
+        return path
+
+    @staticmethod
+    def _get(x):
+        return np.load(x, mmap_mode="r") if isinstance(x, str) else x
+
+    def add_view(self, z, vis=None):
+        """Append view V: z [N] (stored as float32 on z > 0), vis [N] bool (required when fmin is None)."""
+        z32 = np.asarray(z, np.float32)
+        ids = np.nonzero(z32 > 0)[0]
+        zv = z32[ids]
+        self.zmax[ids] = np.maximum(self.zmax[ids], zv)
+        if self.fmin is None:
+            if vis is None:
+                raise ValueError("ViewContributions without fmin needs an explicit visibility per view")
+            vids = np.nonzero(np.asarray(vis, bool))[0].astype(self._idt)
+            self._vis.append(self._keep("vis", vids))
+        self._z.append((self._keep("zid", ids.astype(self._idt)), self._keep("z", zv)))
+
+    def view(self, v):
+        """(ids [n] sorted, z [n] float32) of view v's support."""
+        i, z = self._z[v]
+        return self._get(i), self._get(z)
+
+    def z_at(self, v, ids):
+        """float32 z_v at `ids` (0 where the view has no contribution)."""
+        zi, zv = self.view(v)
+        ids = np.asarray(ids)
+        out = np.zeros(len(ids), np.float32)
+        if len(zi) and len(ids):
+            pos = np.minimum(np.searchsorted(zi, ids), len(zi) - 1)
+            hit = zi[pos] == ids
+            out[hit] = zv[pos[hit]]
+        return out
+
+    def omega_at(self, v, ids):
+        """float32 omega = z_v / zmax at `ids` (0 where zmax == 0), the vote weight."""
+        zm = self.zmax[ids]
+        return np.where(zm > 0, self.z_at(v, ids) / np.where(zm > 0, zm, np.float32(1.0)), np.float32(0.0))
+
+    def vis_at(self, v, ids):
+        """bool observability of `ids` in view v."""
+        ids = np.asarray(ids)
+        if self.fmin is not None:
+            z = self.z_at(v, ids).astype(np.float64)
+            zm = self.zmax[ids].astype(np.float64)
+            return (np.where(zm > 0, z / np.where(zm > 0, zm, 1.0), 0.0) >= self.fmin) & (z > 0)
+        vi = self._get(self._vis[v])
+        if not len(vi) or not len(ids):
+            return np.zeros(len(ids), bool)
+        pos = np.minimum(np.searchsorted(vi, ids), len(vi) - 1)
+        return vi[pos] == ids
+
+    def observed_count(self, v):
+        """Number of Gaussians observed in view v."""
+        if self.fmin is None:
+            return int(len(self._get(self._vis[v])))
+        zi, _ = self.view(v)
+        return int(self.vis_at(v, zi).sum())
+
+    def compact(self, cols):
+        """(Z [V, len(cols)] float32, VIS [V, len(cols)] bool) restricted to the sorted columns `cols`."""
+        cols = np.asarray(cols)
+        Zc = np.zeros((self.V, len(cols)), np.float32)
+        Vc = np.zeros((self.V, len(cols)), bool)
+        for v in range(self.V):
+            Zc[v] = self.z_at(v, cols)
+            Vc[v] = self.vis_at(v, cols)
+        return Zc, Vc
+
+
+def as_contributions(Z, VIS):
+    """ViewContributions of (Z, VIS): passed through when Z already is one, else from dense arrays."""
+    return Z if isinstance(Z, ViewContributions) else ViewContributions.from_dense(Z, VIS)
+
+
 def participation(x, axis=None):
     """(sum x)^2 / sum x^2: effective number of contributors of non-negative weights (0 when empty)."""
     x = np.asarray(x, np.float64)
@@ -144,40 +256,90 @@ def view_signatures(transpose, label, n_regions, chunk):
     return z, un, sigs, stats
 
 
+def region_block(sigs, classes, z_of):
+    """CSR pieces of one view's regions: fractions f of every region, masses m of target regions only.
+
+    Args:
+        sigs: [(ids, m)] per region (view_signatures); classes: confident class per region (-1 none);
+        z_of: callable(ids) -> float32 z_v at ids.
+
+    Returns dict n (rows), f_len / f_idx / f_val (all rows), m_len / m_idx / m_val (rows of class 1 only; empty
+    rows otherwise: association reads masses of target regions only). Rows keep sorted, unique columns
+    (duplicates are summed, as the COO -> CSR conversion did).
+    """
+    f_len, f_idx, f_val, m_len, m_idx, m_val = [], [], [], [], [], []
+    for (ids, m), c in zip(sigs, classes):
+        ids, m = np.asarray(ids, np.int64), np.asarray(m, np.float64)
+        if len(ids) > 1 and np.any(np.diff(ids) <= 0):
+            ids, inv = np.unique(ids, return_inverse=True)
+            m = np.bincount(inv, weights=m, minlength=len(ids))
+        f_len.append(len(ids))
+        f_idx.append(ids)
+        f_val.append(np.minimum(m / np.maximum(z_of(ids), 1e-30), 1.0))
+        tgt = c == 1
+        m_len.append(len(ids) if tgt else 0)
+        if tgt:
+            m_idx.append(ids)
+            m_val.append(m)
+
+    def cat(a, dt):
+        return np.concatenate(a).astype(dt) if a else np.zeros(0, dt)
+    return {"n": len(f_len), "f_len": np.asarray(f_len, np.int64), "f_idx": cat(f_idx, np.int64),
+            "f_val": cat(f_val, np.float64), "m_len": np.asarray(m_len, np.int64), "m_idx": cat(m_idx, np.int64),
+            "m_val": cat(m_val, np.float64)}
+
+
 class RegionTable(object):
     """Every final local region of every view, with sparse signatures (rows = global region index).
 
     Attributes: view [n], local [n], cls [n] confident class or -1, target [n] bool, desc [n, D] float32
-    (unit, NaN rows unreliable), desc_ok [n], M / F csr [n, N] (mass m, fraction f), mass_neff [n].
+    (unit, NaN rows unreliable), desc_ok [n], F csr [n, N] (fraction f, every region), M csr [n, N] (mass m,
+    rows of TARGET regions only; other rows empty), mass / mass_neff [n] (of M: 0 for non-target rows).
+
+    views: per view dict with "classes", "descriptors", "purity" and either "block" (region_block, built
+    while rendering so the raw signatures can be dropped) or "signatures" [(ids, m)]; Z: dense [V, N] or
+    ViewContributions (z of each view for f = min(m / z, 1)).
     """
 
     def __init__(self, views, N, Z):
         from scipy import sparse
-        rows, cols, vals, fvals = [], [], [], []
-        self.view, self.local, self.cls, self.desc, self.desc_ok, self.records = [], [], [], [], [], []
-        g = 0
+        self.view, self.local, self.cls, self.desc, self.desc_ok = [], [], [], [], []
+        blocks = []
         for v, vd in enumerate(views):
-            for r, (ids, m) in enumerate(vd["signatures"]):
-                rows.append(np.full(len(ids), g))
-                cols.append(ids)
-                vals.append(m)
-                fvals.append(np.minimum(m / np.maximum(Z[v][ids], 1e-30), 1.0))
+            b = vd.get("block")
+            if b is None:
+                if isinstance(Z, ViewContributions):
+                    def z_of(ids, v=v):
+                        return Z.z_at(v, ids)
+                else:
+                    zrow = np.asarray(Z[v], np.float32)
+
+                    def z_of(ids, zrow=zrow):
+                        return zrow[ids]
+                b = region_block(vd["signatures"], vd["classes"], z_of)
+            blocks.append(b)
+            for r in range(b["n"]):
                 self.view.append(v)
                 self.local.append(r)
                 self.cls.append(vd["classes"][r])
                 d = vd["descriptors"][r]
-                ok = d is not None and vd["purity"][r] >= 0.5
                 self.desc.append(d if d is not None else None)
-                self.desc_ok.append(ok)
-                g += 1
+                self.desc_ok.append(d is not None and vd["purity"][r] >= 0.5)
+        g = len(self.view)
         self.n, self.N = g, N
-        def cat(a, dt):
-            return np.concatenate(a).astype(dt) if a else np.zeros(0, dt)
-        r_, c_ = cat(rows, np.int64), cat(cols, np.int64)
-        self.M = sparse.csr_matrix((cat(vals, np.float64), (r_, c_)), shape=(g, N))
-        self.F = sparse.csr_matrix((cat(fvals, np.float64), (r_, c_)), shape=(g, N))
-        self.M.sort_indices()
-        self.F.sort_indices()
+
+        def csr(kind, blocks):
+            lens = np.concatenate([b[kind + "_len"] for b in blocks]) if blocks else np.zeros(0, np.int64)
+            nnz = int(lens.sum())
+            it = np.int32 if max(nnz, N) < 2 ** 31 else np.int64
+            indptr = np.zeros(g + 1, it)
+            np.cumsum(lens, out=indptr[1:])
+            idx = np.concatenate([b[kind + "_idx"].astype(it) for b in blocks]) if blocks else np.zeros(0, it)
+            val = np.concatenate([b[kind + "_val"] for b in blocks]) if blocks else np.zeros(0)
+            return sparse.csr_matrix((val, idx, indptr), shape=(g, N))
+        self.F = csr("f", blocks)
+        self.M = csr("m", blocks)
+        del blocks
         self.view, self.local, self.cls = (np.asarray(self.view, np.int64), np.asarray(self.local, np.int64),
                                            np.asarray(self.cls, np.int64))
         self.desc_ok = np.asarray(self.desc_ok, bool)
@@ -200,65 +362,180 @@ def _row(F, k):
     return F.indices[s:e], F.data[s:e]
 
 
-def pair_cues(table, Z, VIS, mc):
+_EDGE_FLOAT_COLS = ("overlap", "jaccard", "frac_a", "frac_b", "n_shared", "c_a", "c_b", "n_a", "n_b", "cosine",
+                    "score")
+
+
+def _pair_block(table, Ft, Mt, pos, Zc, VISc, va, vb, A, B, mc):
+    """Cues and status of EVERY (a in A, b in B) target-region pair of views (va, vb), as [len(A), len(B)] arrays.
+
+    Vectorised form of the per-pair rule (_classify_pair is the scalar specification; same arithmetic, same
+    order of tests). Ft / Mt: fractions / masses of the target rows restricted to the target columns;
+    pos: region -> target row; Zc / VISc: z and observability on those columns.
+    Returns dict of the module-doc quantities plus "status" (int8) and "score" (NaN unless positive).
+    """
+    fmin = mc["signature_min_fraction"]
+    J = VISc[va] & VISc[vb]
+    W = np.minimum(Zc[va], Zc[vb]) * J
+    FA, FB = Ft[pos[A]], Ft[pos[B]]
+    den_a, den_b = np.asarray(FA @ W).ravel(), np.asarray(FB @ W).ravel()
+    n_a, n_b = participation_rows(FA, W), participation_rows(FB, W)
+    c_a = (Mt[pos[A]] @ VISc[vb].astype(np.float64)) / np.maximum(table.mass[A], 1e-30)
+    c_b = (Mt[pos[B]] @ VISc[va].astype(np.float64)) / np.maximum(table.mass[B], 1e-30)
+    # pairs sharing a co-observed, non-negligible contributor: exact overlap numerators (sparse, per pair)
+    co = (_support(FA, J, fmin) @ _support(FB, J, fmin).T).tocoo()
+    num = np.zeros((len(A), len(B)))
+    nsh = np.zeros((len(A), len(B)))
+    for x, y in zip(co.row, co.col):
+        ia, fa = _row(Ft, pos[A[x]])
+        ib, fb = _row(Ft, pos[B[y]])
+        common, pa, pb = np.intersect1d(ia, ib, assume_unique=True, return_indices=True)
+        xm = W[common] * np.minimum(fa[pa], fb[pb])
+        num[x, y] = xm.sum()
+        nsh[x, y] = participation(xm)
+    da, db = den_a[:, None], den_b[None, :]
+    den = np.minimum(da, db)
+    ov = np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0)
+    jac = num / np.maximum(da + db - num, 1e-30)
+    small_is_a = table.mass_neff[A][:, None] <= table.mass_neff[B][None, :]
+    ca, cb = np.broadcast_to(c_a[:, None], num.shape), np.broadcast_to(c_b[None, :], num.shape)
+    common = np.where(small_is_a, ca, cb)
+    ok = table.desc_ok[A][:, None] & table.desc_ok[B][None, :]
+    cos = np.full(num.shape, np.nan)
+    if ok.any():
+        # float32 matrix product: rounds differently from a per-pair np.dot by <= ~1e-7
+        dot = (table.descm[A] @ table.descm[B].T).astype(np.float64)
+        cos = np.where(ok, dot, np.nan)
+    na, nb = np.broadcast_to(n_a[:, None], num.shape), np.broadcast_to(n_b[None, :], num.shape)
+    # _classify_pair, test by test: the first matching rule decides
+    mcf, msh = mc["min_common_fraction"], mc["min_shared_gaussians"]
+    status = np.ones(num.shape, np.int8)
+    rest = np.ones(num.shape, bool)
+    finite = np.isfinite(cos)
+    for code, hit in ((2, (ca >= mcf) & (cb >= mcf) & (na >= msh) & (nb >= msh) & (ov <= mc["conflict_max_overlap"])),
+                      (4, common < mcf), (5, nsh < msh), (6, ov < mc["min_overlap"]),
+                      (3, finite & (cos < mc["min_cosine"]))):
+        h = rest & hit
+        status[h] = code
+        rest &= ~h
+    gw = mc["geometry_weight"]
+    with np.errstate(invalid="ignore"):
+        score = np.where(status == 1, np.where(finite, (1 - gw) * cos + gw * jac, jac), np.nan)
+    fra = np.where(da > 0, num / np.where(da > 0, da, 1.0), 0.0)
+    frb = np.where(db > 0, num / np.where(db > 0, db, 1.0), 0.0)
+    return {"num": num, "overlap": ov, "jaccard": jac, "frac_a": fra, "frac_b": frb, "n_shared": nsh, "c_a": ca,
+            "c_b": cb, "n_a": na, "n_b": nb, "cosine": cos, "score": score, "status": status}
+
+
+def pair_cues(table, Z, VIS, mc, log=None):
     """Evidence of every cross-view pair of target regions -> dict of edge arrays (see module doc).
 
-    Pairs with no shared co-observed support that are not cannot-links are UNKNOWN and only counted.
+    Pairs with no shared co-observed support that are not cannot-links are UNKNOWN and only counted
+    ("unknown_pairs_without_shared_support"). Cannot-links are kept only between regions of one connected
+    component of the positive-edge graph ("cannot_links_between_components" counts the others): the
+    union-find merges along positive edges only, so a final cluster never spans two such components, and a
+    composite region's inner clusters lie in its own component. A cannot-link across components can thus never
+    block a union, flag a composite or be a transitive violation: dropping it leaves every result unchanged,
+    and keeps memory bounded when thousands of regions per view pair are co-observed (tree01: ~1e9 pairs).
+
+    Two passes over the view pairs (vectorised per pair, _pair_block): (1) every non-cannot-link edge with its
+    cues and the (a, b) ids of all cannot-links; (2) the cues of the kept cannot-links. Edge order: (view of a,
+    view of b, a, b), as a per-pair loop over views and regions gives.
     """
-    V = Z.shape[0]
-    fmin = mc["signature_min_fraction"]
-    cols = {k: [] for k in ("a", "b", "overlap", "jaccard", "frac_a", "frac_b", "n_shared", "c_a", "c_b", "n_a",
-                            "n_b", "cosine", "score", "status")}
-    unknown_silent = 0
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from fruit3dgspp.progress import progress
+    vc = as_contributions(Z, VIS)
+    V = vc.V
+    # Every quantity involves target-region columns only: restrict to them (identical values; the per-pair
+    # vectors shrink from N to the Gaussians any target region touches).
+    tg = np.nonzero(table.target)[0]
+    pos = np.full(table.n, -1, np.int64)
+    pos[tg] = np.arange(len(tg))
+    keep = np.unique(table.F[tg].indices) if len(tg) else np.zeros(0, np.int64)
+    Ft, Mt = table.F[tg][:, keep].tocsr(), table.M[tg][:, keep].tocsr()
+    Ft.sort_indices()
+    Mt.sort_indices()
+    Zc, VISc = vc.compact(keep)
     tidx = [np.nonzero(table.target & (table.view == v))[0] for v in range(V)]
-    for va in range(V):
-        for vb in range(va + 1, V):
+    vpairs = [(va, vb) for va in range(V) for vb in range(va + 1, V) if tidx[va].size and tidx[vb].size]
+    cols = {k: [] for k in ("a", "b", "status") + _EDGE_FLOAT_COLS}
+    cannot = []                                     # per view pair: (a, b) int32 of every cannot-link
+    unknown_silent = 0
+    count = {"edges": 0, "cannot": 0}
+
+    def add(blk, sel, A, B):
+        x, y = np.nonzero(sel)
+        count["edges"] += len(x)
+        cols["a"].append(A[x])
+        cols["b"].append(B[y])
+        cols["status"].append(blk["status"][x, y].astype(np.int64))
+        for k in _EDGE_FLOAT_COLS:
+            cols[k].append(np.asarray(blk[k][x, y], np.float64))
+
+    it = progress(vpairs, "[object-extract mcm] association 1/2: view pairs", unit="pair") \
+        if len(vpairs) > 200 else vpairs
+    for va, vb in it:
+        A, B = tidx[va], tidx[vb]
+        blk = _pair_block(table, Ft, Mt, pos, Zc, VISc, va, vb, A, B, mc)
+        st = blk["status"]
+        silent = (st >= 4) & (st <= 6) & (blk["num"] <= 0)
+        unknown_silent += int(silent.sum())
+        add(blk, ~silent & (st != 2), A, B)
+        x, y = np.nonzero(st == 2)
+        if x.size:
+            cannot.append(np.stack([A[x], B[y]]).astype(np.int32))
+            count["cannot"] += x.size
+        if hasattr(it, "set_postfix_str"):
+            it.set_postfix_str("edges {} | cannot-links {}".format(count["edges"], count["cannot"]))
+
+    def collect():
+        """Concatenate and empty the collected edge columns."""
+        res = {k: (np.concatenate(v) if v else np.zeros(0)).astype(np.int64 if k in ("a", "b", "status")
+                                                                 else np.float64) for k, v in cols.items()}
+        for v in cols.values():
+            v.clear()
+        return res
+    out = collect()
+    cab = np.concatenate(cannot, axis=1).astype(np.int64) if cannot else np.zeros((2, 0), np.int64)
+    del cannot
+    # connected components of the positive-edge graph
+    p = out["status"] == 1
+    g = coo_matrix((np.ones(int(p.sum())), (out["a"][p], out["b"][p])), shape=(table.n, table.n))
+    _, comp = connected_components(g, directed=False)
+    same = comp[cab[0]] == comp[cab[1]]
+    n_between = int((~same).sum())
+    cab = cab[:, same]
+    if log is not None:
+        log("[object-extract mcm] association: {} edges, {} cannot-links ({} inside positive components kept, "
+            "{} between components dropped: they can never constrain a merge)".format(
+                len(out["a"]), n_between + cab.shape[1], cab.shape[1], n_between))
+    if cab.shape[1]:
+        # pass 2: cues of the kept cannot-links, per view pair
+        va_all, vb_all = table.view[cab[0]], table.view[cab[1]]
+        key = va_all * V + vb_all
+        order = np.argsort(key, kind="stable")
+        cab, key = cab[:, order], key[order]
+        starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+        ends = np.r_[starts[1:], len(key)]
+        it2 = progress(list(zip(starts, ends)), "[object-extract mcm] association 2/2: cannot-link cues",
+                       unit="pair") if len(starts) > 200 else zip(starts, ends)
+        for s, e in it2:
+            va, vb = int(key[s] // V), int(key[s] % V)
             A, B = tidx[va], tidx[vb]
-            if not A.size or not B.size:
-                continue
-            J = VIS[va] & VIS[vb]
-            W = np.minimum(Z[va], Z[vb]) * J
-            FA, FB = table.F[A], table.F[B]
-            den_a, den_b = FA @ W, FB @ W
-            n_a = participation_rows(FA, W)
-            n_b = participation_rows(FB, W)
-            c_a = (table.M[A] @ VIS[vb].astype(np.float64)) / np.maximum(table.mass[A], 1e-30)
-            c_b = (table.M[B] @ VIS[va].astype(np.float64)) / np.maximum(table.mass[B], 1e-30)
-            # pairs sharing a co-observed, non-negligible contributor
-            co = (_support(FA, J, fmin) @ _support(FB, J, fmin).T).tocoo()
-            num = np.zeros((len(A), len(B)))
-            nsh = np.zeros((len(A), len(B)))
-            for x, y in zip(co.row, co.col):
-                ia, fa = _row(table.F, A[x])
-                ib, fb = _row(table.F, B[y])
-                common, pa, pb = np.intersect1d(ia, ib, assume_unique=True, return_indices=True)
-                xm = W[common] * np.minimum(fa[pa], fb[pb])
-                num[x, y] = xm.sum()
-                nsh[x, y] = participation(xm)
-            for x in range(len(A)):
-                for y in range(len(B)):
-                    a, b = A[x], B[y]
-                    den = min(den_a[x], den_b[y])
-                    ov = num[x, y] / den if den > 0 else 0.0
-                    jac = num[x, y] / max(den_a[x] + den_b[y] - num[x, y], 1e-30)
-                    small_is_a = table.mass_neff[a] <= table.mass_neff[b]
-                    common_frac = c_a[x] if small_is_a else c_b[y]
-                    cos = float(np.dot(table.descm[a], table.descm[b])) \
-                        if table.desc_ok[a] and table.desc_ok[b] else np.nan
-                    status, score = _classify_pair(ov, jac, nsh[x, y], common_frac, c_a[x], c_b[y], n_a[x], n_b[y],
-                                                   cos, mc)
-                    if status in (4, 5, 6) and num[x, y] <= 0:
-                        unknown_silent += 1
-                        continue
-                    fra = num[x, y] / den_a[x] if den_a[x] > 0 else 0.0
-                    frb = num[x, y] / den_b[y] if den_b[y] > 0 else 0.0
-                    for k, val in (("a", a), ("b", b), ("overlap", ov), ("jaccard", jac), ("frac_a", fra),
-                                   ("frac_b", frb), ("n_shared", nsh[x, y]),
-                                   ("c_a", c_a[x]), ("c_b", c_b[y]), ("n_a", n_a[x]), ("n_b", n_b[y]),
-                                   ("cosine", cos), ("score", score), ("status", status)):
-                        cols[k].append(val)
-    out = {k: np.asarray(v, np.int64 if k in ("a", "b", "status") else np.float64) for k, v in cols.items()}
+            blk = _pair_block(table, Ft, Mt, pos, Zc, VISc, va, vb, A, B, mc)
+            sel = np.zeros(blk["status"].shape, bool)
+            sel[np.searchsorted(A, cab[0, s:e]), np.searchsorted(B, cab[1, s:e])] = True
+            if np.any(blk["status"][sel] != 2):
+                raise RuntimeError("association pass 2 disagrees with pass 1 on view pair ({}, {})".format(va, vb))
+            add(blk, sel, A, B)
+        extra = collect()
+        for k in out:
+            out[k] = np.concatenate([out[k], extra[k]])
+    srt = np.lexsort((out["b"], out["a"], table.view[out["b"]], table.view[out["a"]]))
+    out = {k: v[srt] for k, v in out.items()}
     out["unknown_pairs_without_shared_support"] = unknown_silent
+    out["cannot_links_between_components"] = n_between
     return out
 
 
@@ -304,40 +581,59 @@ def constrained_union_find(n, a, b, score, cannot_a, cannot_b, margin):
     Returns:
         (root [n] component representative, edge_status [E] 1 accepted / 7 blocked / 8 redundant,
          ambiguous [n] bool, blocked examples list).
+
+    Cannot-links are held as a symmetric CSR adjacency (numpy, 2 x 8 bytes per link): a union of components
+    P and Q is blocked when any cannot-link neighbour of a member of the side with fewer links lies in the
+    other component. Same decisions as checking members(Q) against the union of P's cannot-link sets.
     """
-    parent = np.arange(n)
-    members = {k: {k} for k in range(n)}
-    conf = {k: set() for k in range(n)}
-    for x, y in zip(cannot_a, cannot_b):
-        conf[int(x)].add(int(y))
-        conf[int(y)].add(int(x))
-    comp_conf = {k: set(conf[k]) for k in range(n)}
+    a, b = np.asarray(a, np.int64), np.asarray(b, np.int64)
+    score = np.asarray(score, np.float64)
+    ca, cb = np.asarray(cannot_a, np.int64), np.asarray(cannot_b, np.int64)
+    src = np.concatenate([ca, cb])
+    nbr = np.concatenate([cb, ca])[np.argsort(src, kind="stable")]
+    deg = np.bincount(src, minlength=n).astype(np.int64)
+    indptr = np.zeros(n + 1, np.int64)
+    np.cumsum(deg, out=indptr[1:])
+    label = np.arange(n)                         # current component of every node
+    members = {}                                 # component -> member list (singletons implicit)
+    links = deg.copy()                           # cannot-link endpoints per component
 
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+    def gather(mem):
+        """Cannot-link neighbours of the nodes `mem` (int array)."""
+        s, e = indptr[mem], indptr[mem + 1]
+        cnt = e - s
+        tot = int(cnt.sum())
+        if tot == 0:
+            return np.zeros(0, np.int64)
+        off = np.repeat(s - np.r_[0, np.cumsum(cnt)[:-1]], cnt)
+        return nbr[np.arange(tot) + off]
 
-    order = sorted(range(len(a)), key=lambda e: (-score[e], int(a[e]), int(b[e])))
+    order = np.lexsort((b, a, -score))           # (-score, a, b) ascending
     status = np.zeros(len(a), np.int64)
     best = np.full(n, -np.inf)
     blocked = []
     for e in order:
         x, y = int(a[e]), int(b[e])
-        rx, ry = find(x), find(y)
+        rx, ry = int(label[x]), int(label[y])
         if rx == ry:
             status[e] = 8
             continue
-        if members[ry] & comp_conf[rx]:
-            status[e] = 7
-            blocked.append(e)
-            continue
-        if len(members[rx]) < len(members[ry]):
-            rx, ry = ry, rx
-        parent[ry] = rx
-        members[rx] |= members.pop(ry)
-        comp_conf[rx] |= comp_conf.pop(ry)
+        if links[rx] and links[ry]:
+            small, other = (rx, ry) if links[rx] <= links[ry] else (ry, rx)
+            if np.any(label[gather(np.asarray(members.get(small, [small]), np.int64))] == other):
+                status[e] = 7
+                blocked.append(e)
+                continue
+        mx, my = members.get(rx, [rx]), members.get(ry, [ry])
+        if len(mx) < len(my):
+            rx, ry, mx, my = ry, rx, my, mx
+        label[np.asarray(my, np.int64)] = rx
+        if rx not in members:
+            members[rx] = list(mx)
+        members[rx].extend(my)
+        members.pop(ry, None)
+        links[rx] += links[ry]
+        links[ry] = 0
         status[e] = 1
         best[x] = max(best[x], score[e])
         best[y] = max(best[y], score[e])
@@ -348,8 +644,7 @@ def constrained_union_find(n, a, b, score, cannot_a, cannot_b, margin):
         for x in (int(a[e]), int(b[e])):
             if np.isfinite(best[x]) and score[e] >= best[x] - margin:
                 ambiguous[x] = True
-    root = np.array([find(k) for k in range(n)])
-    return root, status, ambiguous, blocked
+    return label.copy(), status, ambiguous, blocked
 
 
 def cluster_conflicts(labels, cannot_a, cannot_b):
@@ -377,10 +672,10 @@ def composite_regions(n, cluster, a, b, frac_a, frac_b, positive, cannot_a, cann
     explained by b), frac_b, positive (bool: edge passed the association gates); cannot-link pairs
     (cannot_a, cannot_b); min_frac threshold.
     """
-    neg = set()
-    for x, y in zip(cluster[np.asarray(cannot_a, np.int64)], cluster[np.asarray(cannot_b, np.int64)]):
-        if x >= 0 and y >= 0 and x != y:
-            neg.add((int(min(x, y)), int(max(x, y))))
+    cx, cy = cluster[np.asarray(cannot_a, np.int64)], cluster[np.asarray(cannot_b, np.int64)]
+    m = (cx >= 0) & (cy >= 0) & (cx != cy)
+    K = int(cluster.max()) + 1 if len(cluster) else 1
+    neg = np.unique(np.minimum(cx[m], cy[m]) * K + np.maximum(cx[m], cy[m]))   # sorted cluster-pair keys
     inner = {}                                                    # r -> {inner cluster: share of r explained}
     for k in np.nonzero(positive)[0]:
         x, y = int(a[k]), int(b[k])
@@ -391,11 +686,14 @@ def composite_regions(n, cluster, a, b, frac_a, frac_b, positive, cannot_a, cann
     out = np.zeros(n, bool)
     for r, d in inner.items():
         ks = sorted(d)
-        out[r] = any((p, q) in neg for i, p in enumerate(ks) for q in ks[i + 1:])
+        if len(ks) > 1 and neg.size:
+            q = np.array([p * K + q for i, p in enumerate(ks) for q in ks[i + 1:]], np.int64)
+            k = np.searchsorted(neg, q)
+            out[r] = bool(np.any(neg[np.minimum(k, len(neg) - 1)] == q))
     return out
 
 
-def associate(table, Z, VIS, mc):
+def associate(table, Z, VIS, mc, log=None):
     """Cross-view association of the target regions -> dict.
 
     Constrained union-find over the positive edges (score order), then two ambiguity checks whose regions
@@ -409,7 +707,7 @@ def associate(table, Z, VIS, mc):
     index), ambiguous / composite [n_regions], edges (pair_cues arrays with final statuses), cluster voting
     views, transitive-check violations.
     """
-    cues = pair_cues(table, Z, VIS, mc)
+    cues = pair_cues(table, Z, VIS, mc, log=log)
     st = cues["status"]
     pos, cl = np.nonzero(st == 1)[0], np.nonzero(st == 2)[0]
     root, est, amb, _ = constrained_union_find(table.n, cues["a"][pos], cues["b"][pos], cues["score"][pos],
@@ -439,32 +737,43 @@ def vote(table, Z, VIS, cluster, ambiguous, mc):
 
     winner: best cluster or -1; share / margin over the informative mass; informative_fraction;
     support_views of the winner; nonfruit and unknown mass; cluster_mass (all clusters).
+    Streams view by view (table rows are in view order): no [V, N] array.
     """
-    N, V = table.N, Z.shape[0]
-    zmax = Z.max(0)
-    omega = np.where(zmax[None] > 0, Z / np.where(zmax[None] > 0, zmax[None], 1.0), 0.0)
+    vc = as_contributions(Z, VIS)
+    N, V = table.N, vc.V
+    if len(table.view) > 1 and np.any(np.diff(table.view) < 0):
+        raise ValueError("vote: region table rows must be ordered by view")
     fmin = mc["signature_min_fraction"]
     nonfruit = np.zeros(N)
     unknown = np.zeros(N)
     keys, vals, vkeys = [], [], []
     C = int(cluster.max()) + 1 if (cluster >= 0).any() else 1
-    assigned = np.zeros((V, N))
-    for g in range(table.n):
-        ids, f = _row(table.F, g)
-        v = table.view[g]
-        assigned[v, ids] += f
-        w = omega[v, ids] * f
-        if table.target[g] and not ambiguous[g]:
-            k = int(cluster[g])
-            keys.append(ids * C + k)
-            vals.append(w)
-            sup = (f >= fmin) & VIS[v, ids]
-            vkeys.append((ids[sup] * C + k) * V + v)
-        elif table.cls[g] >= 0 and not table.target[g]:
-            np.add.at(nonfruit, ids, w)
-        else:
-            np.add.at(unknown, ids, w)
-    unknown += (omega * np.clip(1.0 - assigned, 0.0, 1.0) * (Z > 0)).sum(0)   # unassigned pixels of each view
+    starts = np.searchsorted(table.view, np.arange(V + 1))
+    assigned = np.zeros(N)                     # one view's sum of region fractions (reset after the view)
+    U = np.zeros(N)                            # sum_v omega_v * unassigned fraction_v (unassigned pixels)
+    for v in range(V):
+        rows = range(int(starts[v]), int(starts[v + 1]))
+        for g in rows:
+            ids, f = _row(table.F, g)
+            assigned[ids] += f
+            w = vc.omega_at(v, ids) * f
+            if table.target[g] and not ambiguous[g]:
+                k = int(cluster[g])
+                keys.append(ids * C + k)
+                vals.append(w)
+                sup = (f >= fmin) & vc.vis_at(v, ids)
+                vkeys.append((ids[sup] * C + k) * V + v)
+            elif table.cls[g] >= 0 and not table.target[g]:
+                np.add.at(nonfruit, ids, w)
+            else:
+                np.add.at(unknown, ids, w)
+        zi, zv = vc.view(v)
+        zi = np.asarray(zi)
+        om = zv / vc.zmax[zi]                  # zmax > 0 on the support
+        U[zi] += om * np.clip(1.0 - assigned[zi], 0.0, 1.0)
+        for g in rows:
+            assigned[_row(table.F, g)[0]] = 0.0
+    unknown += U
     winner = np.full(N, -1, np.int64)
     top1, top2 = np.zeros(N), np.zeros(N)
     cmass = np.zeros(N)
@@ -601,10 +910,12 @@ def extract_mcm_instances(dataset, out, cfg, srec, sem, cams, gaussians, pipe, n
     Returns dict: instance [N], semantic_class [N], reason [N], origin [N], votes, association, per-view
     records / label images / panel inputs, info and the generated files read (path, sha256, origin).
     """
+    import shutil
+    import tempfile
     import torch
     from fruit3dgspp.features import mcm_regions as MR
     from fruit3dgspp.geometry.surface_graph import front_visibility
-    from fruit3dgspp.progress import progress
+    from fruit3dgspp.progress import memory_note, phase, progress
     mc, sf, sc = cfg["mcm"], cfg["semantic_field"], cfg["object_segmentation"]
     if not mc["region_id"]:
         raise ValueError("object-extract --backend mcm needs mcm.region_id (run propose-regions first)")
@@ -615,69 +926,105 @@ def extract_mcm_instances(dataset, out, cfg, srec, sem, cams, gaussians, pipe, n
     Pf = sem["p_final"].astype(np.float32)
     known = (sem["valid"].astype(bool) & (sem["status"] == 0)).astype(np.float32)
     ht = torch.from_numpy(np.nan_to_num(node_h, nan=0.0)).float().cuda()
-    Z = np.zeros((len(cams), N), np.float32)
-    VIS = np.zeros((len(cams), N), bool)
-    views, files = [], []
-    for v, cam in enumerate(progress(cams, "[object-extract mcm] views", unit="view")):
-        t0 = time.time()
-        masks0, info, (H0, W0), frec = MR.read_view_proposals(rdir, man, cam.image_name)
-        files.append(frec)
-        H, W = int(cam.image_height), int(cam.image_width)
-        masks, kept = MR.map_masks_nearest(masks0, H0, W0, H, W)
-        quality = (info["predicted_iou"].astype(np.float64) * info["stability_score"])[kept]
-        ev, rgb, dinfo = _view_evidence(cam, gaussians, pipe, out, srec["space_id"], Pf, known, mc)
-        min_area = max(1, int(round(mc["min_area_px"] * (H * W) / float(H0 * W0))))
-        res = MR.build_view_regions(masks, quality, ev, mc, sf["min_margin"], min_area)
-        t1 = time.time()
-        z, un, sigs, mstats = view_signatures(_gpu_transpose(cam, gaussians, pipe), res["label"],
-                                              len(res["regions"]), mc["signature_chunk"])
-        if mc["observability"] == "front_depth":
-            with torch.no_grad():
-                VIS[v] = front_visibility(cam, gaussians, pipe, ht, float(cfg["graph"]["depth_tol"]),
-                                          float(cfg["graph"]["acc_min"]))[0].cpu().numpy()
-        Z[v] = z
-        regions = res["regions"]
-        panel = v < mc["export_views"]                    # keep images only for the exported panels
-        views.append({"name": cam.image_name, "signatures": sigs, "classes": [r.cls for r in regions],
-                      "descriptors": [r.stats["descriptor"] for r in regions],
-                      "purity": [r.stats["token_purity"] for r in regions],
-                      "records": [MR.region_record(r, k) for k, r in enumerate(regions)],
-                      "label": res["label"] if panel else None, "raw_masks": masks if panel else None,
-                      "rgb": rgb if panel else None, "class_mass": ev.num if panel else None,
-                      "known": ev.K if panel else None,
-                      "report": {"image_sha256": man["views"][cam.image_name]["image_sha256"], "proposals": len(masks0),
-                                 "proposals_on_render_grid": len(masks), "render_size": [H, W],
-                                 "proposal_size": [H0, W0], "proposal_classes": {
-                                     str(c): int((res["proposal_classes"] == c).sum()) for c in (-1, 0, 1, 2, 3)},
-                                 "arbitration": res["arbitration"], "merge": res["merge"], "depth": dinfo,
-                                 "mass": mstats,
-                                 "seconds_regions": t1 - t0, "seconds_signatures": time.time() - t1}})
-        log("[object-extract mcm] {}: {} proposals -> {} regions ({} target), {:.1f}s".format(
-            cam.image_name, len(masks0), len(regions), sum(r.cls == 1 for r in regions), time.time() - t0))
-    if mc["observability"] == "contribution":
-        VIS = observed_views(Z, mc["signature_min_fraction"])
-    for v, rec in enumerate(views):
-        rec["report"]["observed_gaussians"] = int(VIS[v].sum())
-    t2 = time.time()
-    table = RegionTable(views, N, Z)
-    assoc = associate(table, Z, VIS, mc)
-    votes = vote(table, Z, VIS, assoc["cluster"], assoc["ambiguous"], mc)
-    inst, cls, reason, origin, dinfo = decide(votes, sem["class"].astype(np.int64), sem["status"],
-                                              sem["valid"].astype(bool), sem["p_final"][:, 1],
-                                              assoc["cluster_voting_views"], mc, sc)
-    info = {"mcm_version": MCM_VERSION, "region_id": mc["region_id"], "region_digest": man["input_digest"],
-            "status": "OK" if table.target.any() else "NO_SUPPORTED_TARGET_REGIONS",
-            "regions_total": int(table.n), "target_regions": int(table.target.sum()),
-            "ambiguous_regions": int(assoc["ambiguous"].sum()), "candidate_clusters": assoc["n_clusters"],
-            "edges_by_status": {EDGE_STATUS[k]: int((assoc["edges"]["status"] == k).sum()) for k in EDGE_STATUS},
-            "unknown_pairs_without_shared_support": assoc["edges"]["unknown_pairs_without_shared_support"],
-            "transitive_violations": assoc["transitive_violations"], "decision": dinfo,
-            "seconds_views": t2 - t_all, "seconds_association_voting": time.time() - t2,
-            "note": "proposal-assisted (SAM regions on RGB), annotation-free; not a pure mask-free result"}
-    if not table.target.any():
-        log("[object-extract mcm] no confident target_fruit region in any view: 0 objects (no fallback)")
-    return {"instance": inst, "semantic_class": cls, "reason": reason, "origin": origin, "votes": votes,
-            "association": assoc, "table": table, "views": views, "info": info, "files": files}
+    # per-view contributions are kept sparse and spilled to a scratch folder inside the run (no [V, N]
+    # arrays: 344 views x 3 M Gaussians would be 4.3 GB per float32 array, 8.7 GB per float64 temporary)
+    spill = tempfile.mkdtemp(prefix=".mcm_contributions_", dir=out)
+    try:
+        contribution = mc["observability"] == "contribution"
+        vc = ViewContributions(N, fmin=mc["signature_min_fraction"] if contribution else None, spill_dir=spill)
+        views, files = [], []
+        totals = {"regions": 0, "target": 0, "proposals": 0}
+        log("[object-extract mcm] {} views, {} Gaussians, observability {}; per-view details in the log file".format(
+            len(cams), N, mc["observability"]))
+        bar = progress(cams, "[object-extract mcm] proposals -> regions -> signatures", unit="view")
+        for v, cam in enumerate(bar):
+            t0 = time.time()
+            masks0, info, (H0, W0), frec = MR.read_view_proposals(rdir, man, cam.image_name)
+            files.append(frec)
+            H, W = int(cam.image_height), int(cam.image_width)
+            masks, kept = MR.map_masks_nearest(masks0, H0, W0, H, W)
+            quality = (info["predicted_iou"].astype(np.float64) * info["stability_score"])[kept]
+            ev, rgb, dinfo = _view_evidence(cam, gaussians, pipe, out, srec["space_id"], Pf, known, mc)
+            min_area = max(1, int(round(mc["min_area_px"] * (H * W) / float(H0 * W0))))
+            res = MR.build_view_regions(masks, quality, ev, mc, sf["min_margin"], min_area)
+            t1 = time.time()
+            z, un, sigs, mstats = view_signatures(_gpu_transpose(cam, gaussians, pipe), res["label"],
+                                                  len(res["regions"]), mc["signature_chunk"])
+            vis = None
+            if not contribution:
+                with torch.no_grad():
+                    vis = front_visibility(cam, gaussians, pipe, ht, float(cfg["graph"]["depth_tol"]),
+                                           float(cfg["graph"]["acc_min"]))[0].cpu().numpy()
+            vc.add_view(z, vis)
+            regions = res["regions"]
+            block = region_block(sigs, [r.cls for r in regions], z.astype(np.float32).__getitem__)
+            del sigs, vis
+            panel = v < mc["export_views"]                    # keep images only for the exported panels
+            views.append({"name": cam.image_name, "block": block, "classes": [r.cls for r in regions],
+                          "descriptors": [r.stats["descriptor"] for r in regions],
+                          "purity": [r.stats["token_purity"] for r in regions],
+                          "records": [MR.region_record(r, k) for k, r in enumerate(regions)],
+                          "label": res["label"] if panel else None, "raw_masks": masks if panel else None,
+                          "rgb": rgb if panel else None, "class_mass": ev.num if panel else None,
+                          "known": ev.K if panel else None,
+                          "report": {"image_sha256": man["views"][cam.image_name]["image_sha256"], "proposals": len(masks0),
+                                     "proposals_on_render_grid": len(masks), "render_size": [H, W],
+                                     "proposal_size": [H0, W0], "proposal_classes": {
+                                         str(c): int((res["proposal_classes"] == c).sum()) for c in (-1, 0, 1, 2, 3)},
+                                     "arbitration": res["arbitration"], "merge": res["merge"], "depth": dinfo,
+                                     "mass": mstats,
+                                     "seconds_regions": t1 - t0, "seconds_signatures": time.time() - t1}})
+            nt = sum(r.cls == 1 for r in regions)
+            totals["regions"] += len(regions)
+            totals["target"] += nt
+            totals["proposals"] += len(masks0)
+            msg = "{}: {} proposals -> {} regions ({} target), {} Gaussians contribute, {:.1f}s".format(
+                cam.image_name, len(masks0), len(regions), nt, int((z > 0).sum()), time.time() - t0)
+            getattr(log, "file", log)("[object-extract mcm] " + msg)
+            bar.set_postfix_str("last: {} regions ({} target) | total target regions {} | {}".format(
+                len(regions), nt, totals["target"], memory_note()))
+        log("[object-extract mcm] views done: {} proposals -> {} regions, {} confident target_fruit regions".format(
+            totals["proposals"], totals["regions"], totals["target"]))
+        for v, rec in enumerate(views):
+            rec["report"]["observed_gaussians"] = vc.observed_count(v)
+        t2 = time.time()
+        with phase("[object-extract mcm] region table (sparse signatures)", log):
+            table = RegionTable(views, N, vc)
+            for rec in views:
+                rec.pop("block", None)
+        log("[object-extract mcm] region table: {} regions, {} target, {} signature entries".format(
+            table.n, int(table.target.sum()), int(table.F.nnz)))
+        with phase("[object-extract mcm] cross-view association", log):
+            assoc = associate(table, vc, None, mc, log=log)
+        st = assoc["edges"]["status"]
+        log("[object-extract mcm] association: {} candidate clusters; edges {}; ambiguous regions {} (composite {})"
+            .format(assoc["n_clusters"], {EDGE_STATUS[k]: int((st == k).sum()) for k in EDGE_STATUS if (st == k).any()},
+                    int(assoc["ambiguous"].sum()), int(assoc["composite"].sum())))
+        with phase("[object-extract mcm] per-Gaussian votes (streamed per view)", log):
+            votes = vote(table, vc, None, assoc["cluster"], assoc["ambiguous"], mc)
+        inst, cls, reason, origin, dinfo = decide(votes, sem["class"].astype(np.int64), sem["status"],
+                                                  sem["valid"].astype(bool), sem["p_final"][:, 1],
+                                                  assoc["cluster_voting_views"], mc, sc)
+        log("[object-extract mcm] decision: {} objects, {} accepted Gaussians, rejected clusters {}; unresolved {}"
+            .format(len(dinfo["object_to_cluster"]), dinfo["accepted_gaussians"], len(dinfo["rejected_clusters"]),
+                    {UNRESOLVED_REASONS[k]: int((reason == k).sum()) for k in UNRESOLVED_REASONS
+                     if k and (reason == k).any()}))
+        info = {"mcm_version": MCM_VERSION, "region_id": mc["region_id"], "region_digest": man["input_digest"],
+                "status": "OK" if table.target.any() else "NO_SUPPORTED_TARGET_REGIONS",
+                "regions_total": int(table.n), "target_regions": int(table.target.sum()),
+                "ambiguous_regions": int(assoc["ambiguous"].sum()), "candidate_clusters": assoc["n_clusters"],
+                "edges_by_status": {EDGE_STATUS[k]: int((assoc["edges"]["status"] == k).sum()) for k in EDGE_STATUS},
+                "unknown_pairs_without_shared_support": assoc["edges"]["unknown_pairs_without_shared_support"],
+                "cannot_links_between_components": assoc["edges"]["cannot_links_between_components"],
+                "transitive_violations": assoc["transitive_violations"], "decision": dinfo,
+                "seconds_views": t2 - t_all, "seconds_association_voting": time.time() - t2,
+                "note": "proposal-assisted (SAM regions on RGB), annotation-free; not a pure mask-free result"}
+        if not table.target.any():
+            log("[object-extract mcm] no confident target_fruit region in any view: 0 objects (no fallback)")
+        return {"instance": inst, "semantic_class": cls, "reason": reason, "origin": origin, "votes": votes,
+                "association": assoc, "table": table, "views": views, "info": info, "files": files}
+    finally:
+        shutil.rmtree(spill, ignore_errors=True)
 
 
 def write_mcm_diagnostics(odir, res, sem_class, colors, n_views):

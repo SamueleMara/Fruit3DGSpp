@@ -1,4 +1,4 @@
-"""Four-class semantic field: target fruit (one species) / leaf / wood / background.
+"""Four-class semantic field: target fruit (one or several named species) / leaf / wood / background.
 
 Pure computations on numpy arrays (no I/O, no rendering). The contract is
 separate from the binary query of features.query and from the 3-class
@@ -12,7 +12,8 @@ Evidence per Gaussian i with unit lifted feature f_i (frozen DINOv3 space):
 
   text (always available, zero-shot): for class c with prompt embeddings
       e_c1..e_cJ (species-specific target prompts, explicit leaf / wood /
-      background competitors), count-normalised log-mean-exp pooling
+      background competitors), count-normalised log-mean-exp pooling (a
+      multi-species target is pooled per species, then the best species)
           S_c(i) = tau_p log( (1/J) sum_j exp(cos(f_i, e_cj) / tau_p) ),
       which lies between the mean (tau_p -> inf) and the max (tau_p -> 0) of the
       prompt cosines: a multimodal class (background: wall, soil, pot, ...) is
@@ -48,21 +49,77 @@ ANNOTATION_IGNORE = 255
 STATUS_NAMES = {0: "known", 1: "unsupported (no valid feature)", 2: "low view support", 3: "ambiguous (small margin)"}
 
 
-def fill_prompts(prompt_families, fruit_type):
-    """Prompt families with "{fruit}" replaced by the species name.
+def fruit_species(fruit_type):
+    """Target species of semantic_field.fruit_type, in the given order, duplicates once.
 
-    Raises ValueError for a missing / generic species name or a family that
-    does not cover exactly the four classes.
+    Accepts one species ("lemon"), a comma-separated list ("lemon,apricot,peach")
+    or a YAML list. A scene with several species (multi-fruit tree) names every
+    one; all of them form the single target_fruit class.
+
+    Raises ValueError for an empty value or a generic name ("fruit"): the
+    prompts are species-specific on purpose (a generic "fruit" prompt is a
+    different, untested query).
     """
-    ft = (fruit_type or "").strip()
-    if not ft or ft.lower() in ("fruit", "fruits"):
-        raise ValueError("semantic_field.fruit_type must name the species (e.g. lemon), not a generic 'fruit'")
+    items = fruit_type if isinstance(fruit_type, (list, tuple)) else str(fruit_type or "").split(",")
+    out = []
+    for s in (str(x).strip() for x in items):
+        if s and s not in out:
+            out.append(s)
+    if not out or any(s.lower() in ("fruit", "fruits") for s in out):
+        raise ValueError("semantic_field.fruit_type must name the species (e.g. lemon, or lemon,apricot,peach for "
+                         "a multi-species scene), not a generic 'fruit'; got {!r}".format(fruit_type))
+    return out
+
+
+def species_slug(fruit_type):
+    """Short id token of the target species ("lemon", "lemon-apricot-peach") for run ids."""
+    return "-".join(s.replace(" ", "_") for s in fruit_species(fruit_type))
+
+
+def species_prompt_groups(prompt_families, fruit_type):
+    """{class: [[prompts of one group], ...]}: one group per species for templates with "{fruit}".
+
+    target_fruit (and any other family whose templates use "{fruit}") gets one
+    group per species (the family's prompts, in order, filled with that species;
+    species-free prompts belong to every group); every other family is a single group. text_probabilities pools
+    within a group and takes the best group, so with one species this is
+    exactly the single-species score.
+    """
+    species = fruit_species(fruit_type)
     if set(prompt_families) != set(CLASS_NAMES):
         raise ValueError("semantic_field.prompts must give prompts for exactly {}".format(CLASS_NAMES))
-    out = {c: [p.replace("{fruit}", ft) for p in prompt_families[c]] for c in CLASS_NAMES}
-    if not any(ft.lower() in p.lower() for p in out["target_fruit"]):
-        raise ValueError("no target_fruit prompt names the species {!r}".format(ft))
+    out = {}
+    for c in CLASS_NAMES:
+        fam = list(prompt_families[c])
+        # list order kept (prompt order is part of the semantic id payload)
+        out[c] = [[p.replace("{fruit}", s) for p in fam] for s in species] if any("{fruit}" in p for p in fam) \
+            else [fam]
+    for s, g in zip(species, out["target_fruit"]):
+        if not any(s.lower() in p.lower() for p in g):
+            raise ValueError("no target_fruit prompt names the species {!r}".format(s))
     return out
+
+
+def fill_prompts(prompt_families, fruit_type):
+    """Prompt families with "{fruit}" replaced by the species name(s): {class: [prompts]} (flat, each once).
+
+    Several species (fruit_species) give every "{fruit}" template once per
+    species. Raises ValueError for a missing / generic species name or a family
+    that does not cover exactly the four classes.
+    """
+    groups = species_prompt_groups(prompt_families, fruit_type)
+    out = {}
+    for c in CLASS_NAMES:
+        out[c] = []
+        for g in groups[c]:
+            out[c] += [p for p in g if p not in out[c]]
+    return out
+
+
+def family_index(prompt_families, fruit_type, prompts):
+    """{class: [[column indices into `prompts`] per group]} for text_probabilities (species-grouped)."""
+    groups = species_prompt_groups(prompt_families, fruit_type)
+    return {c: [[prompts.index(p) for p in g] for g in groups[c]] for c in CLASS_NAMES}
 
 
 def all_prompts(families):
@@ -123,12 +180,23 @@ def text_probabilities(cos, families_index, tau, reduce="logmeanexp", tau_pool=0
 
     Args:
         cos: [n, V] cosines with the prompt embeddings.
-        families_index: {class name: [column indices of its prompts]}.
+        families_index: {class name: [column indices of its prompts]}, or per
+            class a list of index lists (family_index: one group per species);
+            grouped classes are pooled within each group and the best group
+            (nearest species) is the class score, so a multi-species target is
+            not penalised for the species a token does not show.
         tau: softmax temperature (> 0).
         tau_pool: pooling temperature; 0 = tau.
     """
-    groups = [families_index[c] for c in CLASS_NAMES]
-    S = pooled_scores(cos, groups, reduce, tau_pool or tau)
+    tp = tau_pool or tau
+    cols = []
+    for c in CLASS_NAMES:
+        idx = families_index[c]
+        if len(idx) and isinstance(idx[0], (list, tuple, np.ndarray)):
+            cols.append(np.max(pooled_scores(cos, [list(g) for g in idx], reduce, tp), axis=1))
+        else:
+            cols.append(pooled_scores(cos, [idx], reduce, tp)[:, 0])
+    S = np.stack(cols, axis=1)
     logits = S / tau
     return S, logits, softmax(logits)
 

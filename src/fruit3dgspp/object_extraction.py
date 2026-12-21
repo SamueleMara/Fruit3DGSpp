@@ -210,7 +210,7 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
     """Four-class semantic field (zero-shot or one-shot reference) -> <out>/semantics/<id>; see module docstring."""
     from fruit3dgspp import pipeline as P
     from fruit3dgspp.contracts import BlockedError
-    from fruit3dgspp.features.encoders import VISUAL_SPACE_ID, language_space_id
+    from fruit3dgspp.features.encoders import VISUAL_SPACE_ID, language_space_id, space_scale
     from fruit3dgspp.features.field_access import load_field_view
     from fruit3dgspp.features.query import check_same_space
     from fruit3dgspp.provenance import reconstruction_views, view_roles
@@ -218,14 +218,17 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
     ref = sf["reference"]
     families = SC.fill_prompts(sf["prompts"], sf["fruit_type"])
     prompts = SC.all_prompts(families)
-    space = language_space_id(cfg["features"]["language_patch_source"])
+    # the scored field may be a finer (tiled, ".local<s>") sampling of the same frozen token space; the text
+    # vectors are scale-free, so they are always read from the base (global) space id
+    text_space = language_space_id(cfg["features"]["language_patch_source"])
+    space = language_space_id(cfg["features"]["language_patch_source"], sf["feature_scale"])
     if ref["mode"] != "none" and space != VISUAL_SPACE_ID:
         raise ValueError("a reference needs features.language_patch_source backbone: text, prototypes and the head "
                          "must score the same frozen token space")
     log = P.make_logger(out, "semantic_fit")
     with P._Stage(cfg) as entry:
         try:
-            text, tmeta = P._load_text(out, space, prompts, verbatim=True, with_meta=True)
+            text, tmeta = P._load_text(out, text_space, prompts, verbatim=True, with_meta=True)
         except BlockedError as e:
             entry.update(status="BLOCKED", reason="{}; run `encode-classes --class-set semantic_field` (modern env) "
                                                   "first".format(e))
@@ -234,7 +237,7 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
         tau, tau_src = resolve_tau(sf["temperature"], tmeta.get("logit_scale_exp"))
         sel = [text.labels.index(p) for p in prompts]
         T = np.asarray(text.vectors, np.float32)[sel]
-        fam = {c: [prompts.index(p) for p in families[c]] for c in SC.CLASS_NAMES}
+        fam = SC.family_index(sf["prompts"], sf["fruit_type"], prompts)   # species-grouped target
         refd = read_reference(cfg) if ref["mode"] != "none" else None     # declared exception, before the audit
         with P._audit(cfg) as hits:
             scene, gaussians, cams, g_hash, c_hash = P._load_geometry(dataset, geometry, cfg, entry=entry)
@@ -244,20 +247,26 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
                 if ref["image_name"] and ref["mode"] == "registered_view" and ref["image_name"] != refd["record"]["camera"]:
                     raise ValueError("reference.image_name {} but the image bytes are those of {}".format(
                         ref["image_name"], refd["record"]["camera"]))
-            payload = {"version": SEMANTIC_VERSION, "semantic_field": sf, "features": cfg["features"],
+            # feature_scale 1 (the default) is left out of the digest, so ids made before the key existed hold
+            sf_id = {k: v for k, v in sf.items() if not (k == "feature_scale" and v == 1)}
+            payload = {"version": SEMANTIC_VERSION, "semantic_field": sf_id, "features": cfg["features"],
                        "lifting": cfg["lifting"], "views": cfg["views"], "geometry_hash": g_hash,
                        "camera_hash": c_hash, "text_labels": prompts, "seed": cfg["execution"]["seed"],
                        "reference": None if refd is None else {k: refd["record"][k] for k in (
                            "image_sha256", "label_sha256", "class_map", "mode")}}
             digest = _digest(payload)
-            sid = semantic_id or "sem_{}_{}_{}".format("zeroshot" if refd is None else ref["mode"], sf["fruit_type"],
+            sid = semantic_id or "sem_{}_{}_{}".format("zeroshot" if refd is None else ref["mode"],
+                                                       SC.species_slug(sf["fruit_type"]),
                                                        digest[:10])
             sdir = semantic_dir(out, sid)
             _claim_id(os.path.join(sdir, "semantic.json"), digest, "semantic field")
             entry["semantic_id"] = sid
-            fv = load_field_view(out, space, g_hash, c_hash, cfg)
-            check_same_space(fv.space_id, text.space_id)
+            fv = load_field_view(out, space, g_hash, c_hash, cfg, mmap=True)
+            check_same_space(space_scale(fv.space_id)[0], text.space_id)
             N = len(fv.valid)
+            log("[semantic-fit] {} -> {}: {} Gaussians ({} with a valid lifted feature), {} prompts, "
+                "{} feature views, tau {:.4g} ({})".format(space, sid, N, int(fv.valid.sum()), len(prompts),
+                                                           len(cams), tau, tau_src))
             cos_t = fv.text_cos(T, chunk=32768, desc="[semantic-fit] text scores")
             scorer = Scorer(T, fam, tau, sf)
             S_text, P_text = scorer.text(cos_t)
@@ -303,6 +312,8 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
                     r = idx[s:s + 100000]
                     P_final[r] = scorer.final(fv.rows(r), P_prior[r])
             cls, status, margin = SC.class_status(P_final, fv.valid, fv.n_views, sf["min_views"], sf["min_margin"])
+            log("[semantic-fit] classes {} | unknown (-1) {}".format(
+                {n: int((cls == k).sum()) for k, n in enumerate(SC.CLASS_NAMES)}, int((cls < 0).sum())))
             votes = _view_votes(out, space, g_hash, c_hash, cams, gaussians, cfg, scorer, cls, log) \
                 if sf["view_voting"] else None
             entry.update(P._check_unchanged(cfg, gaussians, cams, g_hash, c_hash))
@@ -337,7 +348,8 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
                           if os.path.exists(os.path.join(out, "features", d, "index.json"))})
         rec = {"semantic_id": sid, "semantic_version": SEMANTIC_VERSION, "input_digest": digest,
                "mode": "zero-shot" if refd is None else ref["mode"], "arm": _arm_name(sf, refd),
-               "fruit_type": sf["fruit_type"], "class_names": list(SC.CLASS_NAMES),
+               "fruit_type": sf["fruit_type"], "fruit_species": SC.fruit_species(sf["fruit_type"]),
+               "class_names": list(SC.CLASS_NAMES),
                "prompts": families, "tau": tau, "tau_source": tau_src, "text_pooling": sf["text_pooling"],
                "space_id": space, "geometry_hash": g_hash, "camera_hash": c_hash, "encoders": enc_ids,
                "reference": None if refd is None else refd["record"], "prototype_coverage": proto_cov,
@@ -457,10 +469,16 @@ def _view_votes(out, space, g_hash, c_hash, cams, gaussians, cfg, scorer, cls, l
     acc = ViewConsistency(cls, 1.0, num_classes=len(SC.CLASS_NAMES))
     gen = consistency_views(out, space, g_hash, c_hash, cams, gaussians, cfg,
                             cfg["semantic_debugger"]["consistency_source"], log)
-    for name, ids, mass, feats in progress(gen, "[semantic-fit] view votes", total=len(cams), unit="view"):
-        Pf = scorer.all(np.asarray(feats, np.float32))[4]
-        ok = np.all(np.isfinite(Pf), axis=1)
-        acc.add_prob(np.asarray(ids)[ok], Pf[ok], np.asarray(mass)[ok])
+    from fruit3dgspp.progress import memory_note
+    bar = progress(gen, "[semantic-fit] view votes", total=len(cams), unit="view")
+    for name, ids, mass, feats in bar:
+        ids, mass = np.asarray(ids), np.asarray(mass)
+        for s in range(0, len(ids), 200000):                 # bounded [chunk, D] scorer temporaries
+            Pf = scorer.all(np.asarray(feats[s:s + 200000], np.float32))[4]
+            ok = np.all(np.isfinite(Pf), axis=1)
+            acc.add_prob(ids[s:s + 200000][ok], Pf[ok], mass[s:s + 200000][ok])
+        bar.set_postfix_str("{} observations | {}".format(len(ids), memory_note()))
+        del feats
     r = acc.result()
     n = np.maximum(r["num_views"], 1)[:, None]
     return {"num_views": r["num_views"], "agreement_rate": r["agreement_rate"].astype(np.float32),
@@ -518,13 +536,14 @@ def load_semantic(out, sid):
 def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=None):
     """Boundary graph + segmentation backend + objects + exports -> <out>/objects/<id>; see module docstring."""
     from fruit3dgspp import pipeline as P
-    from fruit3dgspp.export import write_edge_ply, write_object_plys
-    from fruit3dgspp.features.encoders import VISUAL_SPACE_ID
+    from fruit3dgspp.export import write_edge_ply, write_gaussian_subsets, write_object_plys
+    from fruit3dgspp.features.encoders import VISUAL_SPACE_ID, space_scale
     from fruit3dgspp.features.field_access import load_field_view
     from fruit3dgspp.features.lifting import default_pipe
     from fruit3dgspp.geometry import object_graph as OG
     from fruit3dgspp.reasoning import object_segmentation as OS
     from fruit3dgspp.reasoning.instance_graph import orient_normals
+    from fruit3dgspp.progress import phase
     from fruit3dgspp.reconstruction import checkpoint_ply_path, scene_geometry_arrays
     sem, srec = load_semantic(out, semantic_id)
     sc, ogc, oc = cfg["object_segmentation"], cfg["object_graph"], cfg["objects"]
@@ -534,6 +553,8 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                "seed": cfg["execution"]["seed"]}
     if backend == "mcm":                     # mcm-only identity: earlier backends keep their artifact ids
         payload.update(_mcm_payload(out, cfg))
+    if backend == "mcm_grow":                # mcm_grow-only identity: parent digest + consumed file hashes
+        payload.update(_grow_payload(out, cfg, semantic_id))
     digest = _digest(payload)
     oid = object_id or "obj_{}_{}".format(backend, digest[:10])
     odir = objects_dir(out, oid)
@@ -546,11 +567,18 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
     with P._Stage(cfg) as entry:
         entry.update(object_id=oid, semantic_id=semantic_id, backend=backend)
         with P._audit(cfg) as hits:
-            scene, gaussians, cams, g_hash, c_hash = P._load_geometry(dataset, geometry, cfg, entry=entry)
+            log("[object-extract] {} -> {} (backend {}, semantic field {})".format(geometry, odir, backend,
+                                                                                    semantic_id))
+            with phase("[object-extract] load frozen scene", log):
+                scene, gaussians, cams, g_hash, c_hash = P._load_geometry(dataset, geometry, cfg, entry=entry)
+            log("[object-extract] {} Gaussians, {} feature views; semantic classes {}".format(
+                len(sem["class"]), len(cams), {n: int((sem["class"] == k).sum()) for k, n in
+                                               enumerate(SC.CLASS_NAMES)}))
             if (g_hash, c_hash) != (srec["geometry_hash"], srec["camera_hash"]):
                 raise ValueError("semantic field {} was computed on other geometry / cameras".format(semantic_id))
             try:
-                graph, gmeta = P.load_graph(out, g_hash, c_hash)
+                with phase("[object-extract] load surface graph", log):
+                    graph, gmeta = P.load_graph(out, g_hash, c_hash)
             except FileNotFoundError:
                 if not ogc["build_if_missing"]:
                     raise
@@ -563,23 +591,26 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
             N = len(geo["means"])
             nrm = np.nan_to_num(graph["node_normal"])
             centers = np.stack([c.camera_center.detach().cpu().numpy() for c in cams]).astype(np.float64)
-            view_index = None
+            view_index, vf0 = None, None
             try:
-                vf0 = load_field_view(out, VISUAL_SPACE_ID, g_hash, c_hash, cfg)
+                vf0 = load_field_view(out, VISUAL_SPACE_ID, g_hash, c_hash, cfg, mmap=True)
                 if vf0.best_view is not None and vf0.meta.get("camera_order") == [c.image_name for c in cams]:
                     view_index = vf0.best_view
             except FileNotFoundError:
                 pass
-            oriented, unamb, orient_info = orient_normals(geo["means"], nrm, centers, view_index)
-            reliable = graph["node_reliable"].astype(bool) & unamb
             gi, gj = graph["i"], graph["j"]
-            cues = OG.edge_cues(graph, geo["means"], geo["covariance"], oriented, reliable, ogc)
-            w, adiag = OG.edge_affinity(cues, ogc)
+            with phase("[object-extract] edge cues on {} graph edges".format(len(gi)), log):
+                oriented, unamb, orient_info = orient_normals(geo["means"], nrm, centers, view_index)
+                reliable = graph["node_reliable"].astype(bool) & unamb
+                cues = OG.edge_cues(graph, geo["means"], geo["covariance"], oriented, reliable, ogc)
+                w, adiag = OG.edge_affinity(cues, ogc)
             ref_cut = None
             pipe = default_pipe()
             if ref_labels is not None:
                 ref_cut = _reference_cut(srefd, ref_labels, cams, scene, cfg, gaussians, pipe, graph, gi, gj)
             status, flags, thr = OG.boundary_evidence(cues, ogc, ref_cut)
+            log("[object-extract] boundary status of edges: {}".format(
+                {OG.STATUS[k]: int((status == k).sum()) for k in OG.STATUS}))
             Pf = sem["p_final"].astype(np.float64)
             cls = sem["class"].astype(np.int64)
             valid = sem["valid"].astype(bool)
@@ -604,6 +635,22 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                 inst, labels_sem, reason = mres["instance"], mres["semantic_class"], mres["reason"]
                 target = labels_sem == SC.TARGET
                 sinfo = mres["info"]
+            elif backend == "mcm_grow":
+                # competitive growth of a finished mcm extraction's cores over stored artifacts (no rendering)
+                from fruit3dgspp.reasoning import seeded_region_growth as SRG
+                parent = SRG.load_verified_mcm_parent(
+                    objects_dir(out, cfg["region_growth"]["seed_object_id"]), semantic_id, sem["class"], g_hash,
+                    c_hash, os.path.join(out, "provenance", "file_sha256.json"))
+                field = vf0 if (vf0 is not None and vf0.space_id == srec.get("space_id")) else None
+                if field is None and srec.get("space_id") and srec["space_id"] != VISUAL_SPACE_ID \
+                        and space_scale(srec["space_id"])[0] == VISUAL_SPACE_ID:
+                    # the semantic field scored a finer (".local<s>") sampling of the visual space: grow on that field
+                    field = load_field_view(out, srec["space_id"], g_hash, c_hash, cfg, mmap=True)
+                gres = SRG.grow_instances(parent, sem, gi, gj, geo["means"], graph["node_h"], cues, status, field,
+                                          cfg, log=log)
+                inst, labels_sem, reason = gres["instance_id"], gres["semantic_class"], gres["reason"]
+                target = labels_sem == SC.TARGET
+                sinfo = gres["info"]
             else:
                 labels_sem, reason, sinfo = OS.seeded_potts(Pf, cls, valid, nv, gi, gj, w, status, sc, log=log)
                 target = labels_sem == SC.TARGET
@@ -613,14 +660,23 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                 inst, hyp_rec, fragment = _joint_objects(geo, oriented, reliable, gi, gj, w, status, target, cfg, log)
             # objects too small are unresolved (kept in the scene with their class, never deleted)
             too_small = target & (inst < 0)
-            objects = _object_geometry(geo["means"], inst, oc)
-            fs = _free_space_checks(objects, cams, gaussians, pipe, oc, log)
-            vis = _visibility(cams, gaussians, pipe, graph["node_h"], cfg["graph"], inst)
+            log("[object-extract] backend {}: {} objects, sizes {}".format(
+                backend, int(inst.max()) + 1 if (inst >= 0).any() else 0,
+                np.bincount(inst[inst >= 0]).tolist() if (inst >= 0).any() else []))
+            with phase("[object-extract] object geometry (observed surface, inferred shape)", log):
+                objects = _object_geometry(geo["means"], inst, oc)
+            with phase("[object-extract] free-space checks", log):
+                fs = _free_space_checks(objects, cams, gaussians, pipe, oc, log)
+            with phase("[object-extract] per-camera visibility of objects", log):
+                vis = _visibility(cams, gaussians, pipe, graph["node_h"], cfg["graph"], inst)
             entry.update(P._check_unchanged(cfg, gaussians, cams, g_hash, c_hash))
         entry["mask_files_opened"] = list(hits)
         entry["reference_label_files_opened"] = ref_files
         if backend == "mcm":                 # generated artifacts, logged with hash and origin (not masks)
             entry["generated_region_files_opened"] = mres["files"]
+        if backend == "mcm_grow":            # parent artifacts (generated, hashed), never masks
+            entry["parent_object_id"] = parent["object_id"]
+            entry["parent_files_opened"] = parent["files"]
         membership = np.where(inst >= 0, np.where(valid, 1, 2), 0).astype(np.int8)
         ply, _ = checkpoint_ply_path(geometry, cfg["geometry"]["iteration"])
         os.makedirs(odir, exist_ok=True)
@@ -628,7 +684,16 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                   ("unresolved_reason", reason.astype(np.int8)), ("instance_id", inst.astype(np.int32)),
                   ("membership", membership)] + \
                  [("p_" + c, np.nan_to_num(Pf[:, k], nan=-1.0).astype(np.float32)) for k, c in enumerate(SC.CLASS_NAMES)]
+        log("[object-extract] writing outputs to {}".format(odir))
         p_scene, p_fruits = write_object_plys(ply, odir, fields, inst)
+        # default light 3DGS exports (original attributes only) from the extraction's final classes; object
+        # members carry target_fruit; unknown (-1) and background Gaussians are in neither file
+        fg_ids = [SC.CLASS_IDS[c] for c in ("target_fruit", "leaf", "wood")]
+        subsets = write_gaussian_subsets(ply, odir, [("fruit_only.ply", labels_sem == SC.TARGET),
+                                                     ("foreground_only.ply", np.isin(labels_sem, fg_ids))])
+        for name, r in subsets.items():
+            log("[object-extract] {}: {} of {} Gaussians, {:.1f} MB".format(r["path"], r["gaussians"], N,
+                                                                             r["bytes"] / 2 ** 20))
         np.savez(os.path.join(odir, "object_labels.npz"), instance_id=inst, semantic_class=labels_sem,
                  unresolved_reason=reason, membership=membership, fragment=fragment.astype(np.int32),
                  edge_status=status, edge_affinity=w.astype(np.float16))   # edges: graph/surface_graph.npz order
@@ -658,6 +723,17 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
             codes = MI.UNRESOLVED_REASONS
             MI.write_mcm_diagnostics(odir, mres, sem["class"], cfg["semantic_field"]["colors"],
                                      int(cfg["mcm"]["export_views"]))
+        if backend == "mcm_grow":
+            codes = SRG.GROW_REASONS
+            SRG.write_growth_diagnostics(odir, gres, geo["means"], {
+                "object_id": oid, "parent_object_id": parent["object_id"], "parent_digest": parent["digest"],
+                "parent_files": parent["files"], "parent_checks": parent["checks"], "semantic_id": semantic_id,
+                "semantic_digest": srec["input_digest"], "geometry_hash": g_hash, "camera_hash": c_hash,
+                "graph": {"diagnostics": gmeta.get("diagnostics"), "config": gmeta.get("config")},
+                "region_growth": cfg["region_growth"], "grow_version": SRG.GROW_VERSION,
+                "feature_space": None if field is None else field.space_id,
+                "mask_files_opened": list(hits), "note": "proposal-assisted (MCM parent), annotation-free"},
+                cfg["region_growth"]["export_debug"])
         summary = {"objects_version": OBJECTS_VERSION, "object_id": oid, "input_digest": digest, "backend": backend,
                    "semantic_id": semantic_id, "semantic_arm": srec.get("arm"), "geometry_hash": g_hash,
                    "camera_hash": c_hash, "units": "metres (validated)" if metric else
@@ -669,6 +745,12 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                                                     "boundary_status": bstat, "boundary_thresholds": thr,
                                                     "boundary_cue_counts": {k: int(v.sum()) for k, v in flags.items()},
                                                     "normal_orientation": orient_info},
+                   "gaussian_subsets": dict(subsets, definition={
+                       "fruit_only.ply": "final semantic_class == target_fruit (object members + unassigned "
+                                         "known fruit)",
+                       "foreground_only.ply": "final semantic_class in {target_fruit, leaf, wood}",
+                       "format": "checkpoint 3DGS vertex records, original properties only, checkpoint order; "
+                                 "background and unknown (-1) excluded"}),
                    "membership_codes": MEMBERSHIP, "unresolved_codes": codes,
                    "edge_status_codes": OG.STATUS,
                    "note": "objects are subsets of the original Gaussians (observed surfaces); fitted shapes are "
@@ -678,10 +760,42 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
             _object_views(odir, cams[:int(oc["export_views"])], gaussians, pipe, inst)
         log("[object-extract] {}: {} objects ({}), unresolved target Gaussians {}".format(
             oid, len(recs), backend, int(too_small.sum())))
+        entry["gaussian_subsets"] = {k: v["path"] for k, v in subsets.items()}
         entry.update(status="DONE", output_dir=os.path.abspath(odir), predicted_unique_objects=len(recs),
                      scene_ply=p_scene, boundary_status=bstat)
     P.record_stage(out, "object_extract/" + oid, entry)
     return entry
+
+
+def _grow_payload(out, cfg, semantic_id):
+    """Input-digest entries of backend mcm_grow: growth settings with the concrete parent id, parent digest,
+    sha256 of the consumed parent files and of the stored graph, growth version.
+
+    region_growth.seed_object_id `latest` resolves (run_ids) to the newest finished mcm extraction of the same
+    semantic field and is replaced in cfg by the concrete id (logged). An mcm_grow artifact is never a parent.
+    """
+    from fruit3dgspp import run_ids
+    from fruit3dgspp.pipeline import graph_dir
+    from fruit3dgspp.provenance import file_fingerprint
+    from fruit3dgspp.reasoning.seeded_region_growth import GROW_VERSION
+    rg = cfg["region_growth"]
+    if not rg["seed_object_id"]:
+        raise ValueError("object-extract with backend mcm_grow needs region_growth.seed_object_id=<obj_mcm_id> "
+                         "(or latest)")
+    sid = run_ids.resolve(out, "objects", rg["seed_object_id"], semantic_id=semantic_id, backend="mcm",
+                          flag="region_growth.seed_object_id")
+    rg["seed_object_id"] = sid
+    pdir = objects_dir(out, sid)
+    rec = read_json(os.path.join(pdir, "objects.json"))
+    if rec.get("backend") != "mcm":
+        raise ValueError("region_growth.seed_object_id {} is a {} extraction, not mcm".format(sid, rec.get("backend")))
+    memo = os.path.join(out, "provenance", "file_sha256.json")
+    files = {n: file_fingerprint(os.path.join(pdir, n), memo) for n in (
+        "objects.json", "object_labels.npz", "mcm/votes.npz", "mcm/regions_global.json", "mcm/association_edges.npz")}
+    graph = {n: file_fingerprint(os.path.join(graph_dir(out), n), memo) for n in ("surface_graph.json",
+                                                                                 "surface_graph.npz")}
+    return {"region_growth": dict(rg), "grow_version": GROW_VERSION, "parent_digest": rec.get("input_digest"),
+            "parent_files_sha256": files, "graph_files_sha256": graph}
 
 
 def _mcm_payload(out, cfg):
@@ -805,7 +919,7 @@ def _free_space_checks(objects, cams, gaussians, pipe, oc, log):
     tol_t = torch.as_tensor(np.array([tol[o] for o in own]), dtype=torch.float32, device="cuda")
     n_ev = np.zeros(len(own))
     n_viol = np.zeros(len(own))
-    for cam in cams:
+    for cam in progress(cams, "[object-extract] free-space checks", unit="view"):
         with torch.no_grad():
             D, A = rendered_depth(cam, gaussians, pipe)
             H, W = D.shape
@@ -845,7 +959,7 @@ def _visibility(cams, gaussians, pipe, h, cfg_graph, inst):
     if not ids.size:
         return out
     ht = torch.from_numpy(np.nan_to_num(h, nan=0.0)).float().cuda()
-    for cam in cams:
+    for cam in progress(cams, "[object-extract] object visibility", unit="view"):
         with torch.no_grad():
             fr = front_visibility(cam, gaussians, pipe, ht, float(cfg_graph["depth_tol"]),
                                   float(cfg_graph["acc_min"]))[0].cpu().numpy()

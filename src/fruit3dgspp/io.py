@@ -74,10 +74,19 @@ def camera_hash(records):
 # ---------------------------------------------------------------- json
 
 def write_json(path, obj):
-    """Write JSON (indented); create the folder."""
+    """Write JSON (indented) atomically; create the folder.
+
+    The document goes to <path>.tmp, is fsynced, then renamed over `path`. A crash or a drive that drops
+    mid-write (seen on the USB results SSD, 2026-12-20) then leaves the previous file intact instead of a
+    truncated / 0-byte one that breaks every later read (manifest.json is read-modify-written by each stage).
+    """
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(obj, f, indent=2, default=_json_default)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def read_json(path):
@@ -204,11 +213,13 @@ def write_lifted_field(run_dir, fld, variant=""):
     """Store a GaussianFeatureField."""
     npz, js = lifted_paths(run_dir, fld.space_id, variant)
     os.makedirs(os.path.dirname(npz), exist_ok=True)
-    arrays = dict(features=fld.features.astype(np.float32), support=fld.support.astype(np.float32),
+    # copy=False: the [N, D] arrays are written as they are (no second 12.9 GB copy at tree scale);
+    # np.savez streams them into the (uncompressed) archive in bounded chunks
+    arrays = dict(features=fld.features.astype(np.float32, copy=False), support=fld.support.astype(np.float32),
                   n_views=fld.n_views.astype(np.int32), dispersion=fld.dispersion.astype(np.float32),
                   valid=fld.valid.astype(bool))
     if fld.view_balanced is not None:
-        arrays["view_balanced"] = fld.view_balanced.astype(np.float32)
+        arrays["view_balanced"] = fld.view_balanced.astype(np.float32, copy=False)
     if fld.best_view is not None:
         arrays["best_view"] = fld.best_view.astype(np.int32)
     np.savez(npz, **arrays)
@@ -226,16 +237,55 @@ def _check_field_meta(meta, space_id, expect_geometry_hash, expect_camera_hash):
         raise ValueError("lifted field {} was computed with other cameras (hash mismatch)".format(space_id))
 
 
-def read_lifted_field(run_dir, space_id, expect_geometry_hash=None, expect_camera_hash=None, variant=""):
-    """Load a lifted field; fail when it was lifted on other geometry/cameras."""
+def npz_member_memmap(path, key):
+    """Read-only np.memmap of one member of an UNCOMPRESSED .npz (np.savez), or None when it is compressed.
+
+    np.load cannot memory-map archives; an uncompressed member is a plain .npy stored contiguously, so its
+    data can be mapped at the offset after the zip local header and the .npy header. The mapping is
+    read-only: an attempt to write into it raises instead of silently copying.
+    """
+    import struct
+    import zipfile
+    with zipfile.ZipFile(path) as zf:
+        info = zf.getinfo(key + ".npy")
+        if info.compress_type != zipfile.ZIP_STORED:
+            return None
+        with open(path, "rb") as f:
+            f.seek(info.header_offset)
+            head = f.read(30)
+            if head[:4] != b"PK\x03\x04":
+                raise ValueError("{}: bad zip local header for {}".format(path, key))
+            name_len, extra_len = struct.unpack("<HH", head[26:30])
+            start = info.header_offset + 30 + name_len + extra_len
+            f.seek(start)
+            version = np.lib.format.read_magic(f)
+            shape, fortran, dtype = np.lib.format._read_array_header(f, version)
+            offset = f.tell()
+    return np.memmap(path, dtype=dtype, mode="r", offset=offset, shape=shape, order="F" if fortran else "C")
+
+
+def read_lifted_field(run_dir, space_id, expect_geometry_hash=None, expect_camera_hash=None, variant="",
+                      mmap=False):
+    """Load a lifted field; fail when it was lifted on other geometry/cameras.
+
+    mmap: map the [N, D] arrays (features, view_balanced) read-only from the archive instead of reading
+    them into memory (12.9 GB at 3.15 M Gaussians x 1024); pages are read on access. Falls back to a full
+    read for a compressed archive.
+    """
     npz, js = lifted_paths(run_dir, space_id, variant)
     meta = read_json(js)
     _check_field_meta(meta, space_id, expect_geometry_hash, expect_camera_hash)
     z = np.load(npz)
+
+    def big(key):
+        if key not in z:
+            return None
+        m = npz_member_memmap(npz, key) if mmap else None
+        return z[key] if m is None else m
     return GaussianFeatureField(
-        features=z["features"], support=z["support"], n_views=z["n_views"], dispersion=z["dispersion"],
+        features=big("features"), support=z["support"], n_views=z["n_views"], dispersion=z["dispersion"],
         valid=z["valid"], space_id=space_id, geometry_hash=meta["geometry_hash"],
-        camera_hash=meta["camera_hash"], view_balanced=z["view_balanced"] if "view_balanced" in z else None,
+        camera_hash=meta["camera_hash"], view_balanced=big("view_balanced"),
         meta=meta, best_view=z["best_view"] if "best_view" in z else None)
 
 

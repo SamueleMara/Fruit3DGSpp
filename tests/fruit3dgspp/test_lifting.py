@@ -53,6 +53,27 @@ class CpuReferenceTests(unittest.TestCase):
         # dispersion = 1 - |S|/Z = 1 - sqrt(5)/3
         self.assertAlmostEqual(float(f.dispersion[0]), 1 - math.sqrt(5) / 3, places=6)
 
+    def test_bounded_memory_paths_are_identical(self):
+        """Row-chunked add_rows / channel-chunked sums and the in-place finalize equal the one-shot path
+        bit for bit (synthetic random sums)."""
+        rng = np.random.default_rng(5)
+        N, D = 500, 24
+        views = [(np.sort(rng.choice(N, 300, replace=False)), None, None) for _ in range(4)]
+        views = [(i, rng.normal(size=(len(i), D)).astype(np.float32), rng.random(len(i))) for i, _, _ in views]
+        ref = FieldAccumulator(N, D, 0.1)
+        got = FieldAccumulator(N, D, 0.1)
+        for k, (i, S, Z) in enumerate(views):
+            ref.add_view(i, S, Z, view_index=k)
+            for c0 in range(0, D, 7):                        # channel chunks, as lift_view's sink delivers
+                got.add_rows(i, S[:, c0:c0 + 7], c0, chunk_bytes=4 * 7 * 37)   # 37-row chunks
+            got.add_support(i, Z, view_index=k)
+        np.testing.assert_array_equal(got.S, ref.S)
+        a = ref.finalize("s", "g", "c", 0.3, 1)
+        b = got.finalize("s", "g", "c", 0.3, 1, in_place=True)
+        self.assertIsNone(got.S)                             # buffers handed to the field
+        for k in ("features", "support", "n_views", "dispersion", "valid", "best_view"):
+            np.testing.assert_array_equal(getattr(a, k), getattr(b, k), k)
+
 
 def _camera(H, W):
     zn, zf = 0.01, 100.0
@@ -154,6 +175,20 @@ class RendererTransposeTests(unittest.TestCase):
             np.testing.assert_allclose(Z_full, Z_ref, rtol=1e-4, atol=1e-5)
             np.testing.assert_allclose(S_full, S_ref, rtol=1e-4, atol=1e-5)
             self.assertTrue(set(got_ids.tolist()) == set(np.nonzero(Z_ref > 0)[0].tolist()))
+        # streamed channel chunks (sink) deliver exactly the columns of S
+        ids0, S0, Z0, _ = lift_view(cam, gs, default_pipe(), fmap, channel_chunk=3)
+        S1 = np.zeros_like(S0)
+
+        def sink(i, c0, c1, block):
+            np.testing.assert_array_equal(i, ids0)
+            S1[:, c0:c1] = block
+        ids1, none, Z1, _ = lift_view(cam, gs, default_pipe(), fmap, channel_chunk=3, sink=sink)
+        self.assertIsNone(none)
+        np.testing.assert_array_equal(ids1, ids0)
+        # two renderer calls: the transpose (backward) accumulates with atomics and is not bit-reproducible
+        # between calls (measured: relative differences ~2e-6 between identical calls), hence a tolerance
+        np.testing.assert_allclose(S1, S0, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(Z1, Z0, rtol=1e-5, atol=1e-9)
 
 
 if __name__ == "__main__":

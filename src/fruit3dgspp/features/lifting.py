@@ -89,45 +89,87 @@ class FieldAccumulator:
         self.best_view = np.full(num_gaussians, -1, dtype=np.int32)
         self.best_Z = np.zeros(num_gaussians)
 
-    def add_view(self, ids, S_k, Z_k, view_index=-1):
-        """Add one view's sums for the Gaussians `ids` ([n], [n, D], [n])."""
+    def add_rows(self, ids, block, c0=0, chunk_bytes=256 << 20):
+        """S[ids, c0:c0 + w] += block ([n] unique ids, [n, w]) in row chunks.
+
+        The fancy-index update gathers, adds and scatters an [n, w] temporary; chunking keeps it below
+        chunk_bytes (a whole view of a large scene is several GB at D = 1024). Element-wise float32 adds:
+        the result is identical to one unchunked update.
+        """
         ids = np.asarray(ids)
-        self.S[ids] += S_k.astype(np.float32)
+        w = block.shape[1]
+        step = max(1, int(chunk_bytes) // (4 * max(w, 1)))
+        for s in range(0, len(ids), step):
+            self.S[ids[s:s + step], c0:c0 + w] += np.asarray(block[s:s + step], np.float32)
+
+    def add_support(self, ids, Z_k, view_index=-1):
+        """Add one view's support Z_k [n] of the Gaussians `ids` (support, best view, counted views)."""
+        ids = np.asarray(ids)
         self.Z[ids] += Z_k
         better = Z_k > self.best_Z[ids]
         self.best_Z[ids[better]] = Z_k[better]
         self.best_view[ids[better]] = view_index
         counted = Z_k > self.min_view_support
         self.n_views[ids[counted]] += 1
+        return counted
+
+    def add_view(self, ids, S_k, Z_k, view_index=-1):
+        """Add one view's sums for the Gaussians `ids` ([n], [n, D], [n])."""
+        ids = np.asarray(ids)
+        self.add_rows(ids, S_k)
+        counted = self.add_support(ids, Z_k, view_index)
         if self.VB is not None and counted.any():
             Sc = S_k[counted]
             norm = np.linalg.norm(Sc, axis=1, keepdims=True)
             ok = norm[:, 0] > 0
             self.VB[ids[counted][ok]] += Sc[ok] / norm[ok]
 
-    def finalize(self, space_id, geometry_hash, camera_hash, min_support, min_views, meta=None):
+    def finalize(self, space_id, geometry_hash, camera_hash, min_support, min_views, meta=None, in_place=False):
         """Normalised GaussianFeatureField; Gaussians below the support/view
-        thresholds are invalid (zero feature rows, valid=False), never negatives."""
+        thresholds are invalid (zero feature rows, valid=False), never negatives.
+
+        in_place: normalise the sums inside the accumulator's own [N, D] buffers (no second [N, D] array;
+        12.9 GB at 3.15 M Gaussians x 1024) and detach them from the accumulator, which must not be used
+        afterwards. Rows are processed in chunks either way; values are identical.
+        """
         Z = self.Z
         valid = (Z >= min_support) & (self.n_views >= min_views)
-        norm = np.linalg.norm(self.S, axis=1).astype(np.float64)
-        feats = np.zeros_like(self.S, dtype=np.float32)
-        nz = norm > 0
-        feats[nz] = (self.S[nz] / norm[nz, None]).astype(np.float32)
-        feats[~valid] = 0.0
+        norm = _row_norms(self.S).astype(np.float64)
+        feats = _normalize_rows(self.S, norm, valid, in_place)
         # weighted mean resultant length of unit vectors: ||S|| / Z in [0, 1]
         resultant = np.where(Z > 0, norm / np.maximum(Z, 1e-12), 0.0)
         dispersion = np.clip(1.0 - resultant, 0.0, 1.0).astype(np.float32)
         vb = None
         if self.VB is not None:
-            vnorm = np.linalg.norm(self.VB, axis=1)
-            vb = np.zeros_like(self.VB, dtype=np.float32)
-            vb[vnorm > 0] = (self.VB[vnorm > 0] / vnorm[vnorm > 0, None]).astype(np.float32)
-            vb[~valid] = 0.0
+            vb = _normalize_rows(self.VB, _row_norms(self.VB), valid, in_place)
+        if in_place:
+            self.S, self.VB = None, None
         return GaussianFeatureField(
             features=feats, support=Z.astype(np.float32), n_views=self.n_views.copy(),
             dispersion=dispersion, valid=valid, space_id=space_id, geometry_hash=geometry_hash,
             camera_hash=camera_hash, view_balanced=vb, meta=dict(meta or {}), best_view=self.best_view.copy())
+
+
+def _row_norms(X, rows=262144):
+    """[N] Euclidean row norms of [N, D] float32 X in row chunks (np.linalg.norm(X, axis=1) per chunk:
+    identical values without the full [N, D] squared temporary)."""
+    out = np.empty(len(X), np.float32 if X.dtype == np.float32 else np.float64)
+    for s in range(0, len(X), rows):
+        out[s:s + rows] = np.linalg.norm(X[s:s + rows], axis=1)
+    return out
+
+
+def _normalize_rows(X, norm, valid, in_place, rows=262144):
+    """float32 X / norm per row (zero rows where norm == 0 or ~valid), chunked; into X when in_place."""
+    out = X if in_place else np.zeros_like(X, dtype=np.float32)
+    for s in range(0, len(X), rows):
+        n = np.asarray(norm[s:s + rows], np.float64)
+        blk = np.zeros((len(n), X.shape[1]), np.float32)
+        nz = n > 0
+        blk[nz] = (X[s:s + rows][nz] / n[nz, None]).astype(np.float32)
+        blk[~valid[s:s + rows]] = 0.0
+        out[s:s + rows] = blk
+    return out
 
 
 # ------------------------------------------------------------------ renderer transpose (GPU)
@@ -163,7 +205,7 @@ def transpose_render(camera, gaussians, pipe, targets):
     return x.grad.detach()
 
 
-def lift_view(camera, gaussians, pipe, fmap, channel_chunk=64, pixel_weight=None):
+def lift_view(camera, gaussians, pipe, fmap, channel_chunk=64, pixel_weight=None, sink=None):
     """Lift one view's feature map onto the Gaussians it renders.
 
     Args:
@@ -174,9 +216,11 @@ def lift_view(camera, gaussians, pipe, fmap, channel_chunk=64, pixel_weight=None
         channel_chunk: feature channels per render pass.
         pixel_weight: optional [H, W] float32 factor w_kp >= 0 multiplied into
             the validity (e.g. measured-depth consistency); None = 1.
+        sink: optional callable(ids [n], c0, c1, block [n, c1 - c0] float32) receiving each channel chunk
+            instead of building S_k (bounded memory: a view of a large scene is [n, D] = several GB).
 
     Returns:
-        (ids [n] int64 of Gaussians with Z_k > 0, S_k [n, D] float32,
+        (ids [n] int64 of Gaussians with Z_k > 0, S_k [n, D] float32 (None with sink),
          Z_k [n] float64, stats dict).
     """
     import torch
@@ -205,16 +249,22 @@ def lift_view(camera, gaussians, pipe, fmap, channel_chunk=64, pixel_weight=None
     # validity channel -> Z_k
     Z = transpose_render(camera, gaussians, pipe, w.reshape(1, H, W))[:, 0]
     ids = torch.nonzero(Z > 0).reshape(-1)
+    ids_np = ids.cpu().numpy()
     D = F_tok.shape[1]
-    S = np.zeros((ids.numel(), D), dtype=np.float32)
+    S = np.zeros((ids.numel(), D), dtype=np.float32) if sink is None else None
     for c0 in range(0, D, channel_chunk):
         c1 = min(D, c0 + channel_chunk)
         G = (F_tok[tok_t, c0:c1] * w[:, None]).t().reshape(c1 - c0, H, W).contiguous()
-        S[:, c0:c1] = transpose_render(camera, gaussians, pipe, G)[ids].cpu().numpy()
+        block = transpose_render(camera, gaussians, pipe, G)[ids].cpu().numpy()
+        if sink is None:
+            S[:, c0:c1] = block
+        else:
+            sink(ids_np, c0, c1, block)
+        del G, block
     stats = {"image_name": camera.image_name, "valid_pixel_fraction": float(pix_ok.mean()),
              "mean_pixel_weight": float(w_np[pix_ok].mean()) if pix_ok.any() else None,
              "supported_gaussians": int(ids.numel()), "sum_Z": float(Z.sum().item())}
-    return ids.cpu().numpy(), S, Z[ids].double().cpu().numpy(), stats
+    return ids_np, S, Z[ids].double().cpu().numpy(), stats
 
 
 def depth_consistency_weight(camera, gaussians, pipe, depth, depth_valid, sigma_rel, min_alpha=0.5):
@@ -318,26 +368,46 @@ def lift_scene(cameras, gaussians, run_dir, space_id, cfg, geometry_hash, camera
                 weights[cam.image_name] = (w, st)
         return weights[cam.image_name]
 
+    from fruit3dgspp.progress import memory_note, phase, progress
+    vb_mode = lc["aggregation"] == "view_balanced"
     acc, per_view = None, []
-    for k, cam in enumerate(cameras):
+    log("[lift] {}: {} views, {} Gaussians, {} channels per render pass{}".format(
+        space_id, len(cameras), N, lc["channel_chunk"],
+        " (view_balanced: per-view [n, D] buffers)" if vb_mode else " (streamed channel chunks)"))
+    bar = progress(cameras, "[lift] {}".format(space_id), unit="view")
+    for k, cam in enumerate(bar):
         fmap, _ = read_feature_map(run_dir, space_id, cam.image_name)
         if acc is None:
-            acc = FieldAccumulator(N, fmap.features.shape[-1], lc["min_view_support"],
-                                   view_balanced=(lc["aggregation"] == "view_balanced"))
+            acc = FieldAccumulator(N, fmap.features.shape[-1], lc["min_view_support"], view_balanced=vb_mode)
+            log("[lift] {}: accumulator [{} x {}] float32 = {:.1f} GB | {}".format(
+                space_id, N, acc.S.shape[1], acc.S.nbytes / 2 ** 30, memory_note()))
         pw, dstats = view_weight(cam, fmap)
-        ids, S_k, Z_k, stats = lift_view(cam, gaussians, pipe, fmap, lc["channel_chunk"], pixel_weight=pw)
+        if vb_mode:                          # view-balanced needs the whole per-view row norm
+            ids, S_k, Z_k, stats = lift_view(cam, gaussians, pipe, fmap, lc["channel_chunk"], pixel_weight=pw)
+            acc.add_view(ids, S_k, Z_k, view_index=k)
+            del S_k
+        else:                                # channel chunks go straight into the accumulator
+            ids, _, Z_k, stats = lift_view(cam, gaussians, pipe, fmap, lc["channel_chunk"], pixel_weight=pw,
+                                           sink=lambda i, c0, c1, b: acc.add_rows(i, b, c0))
+            acc.add_support(ids, Z_k, view_index=k)
         stats.update(dstats)
-        acc.add_view(ids, S_k, Z_k, view_index=k)
         per_view.append(stats)
-        if k == 0 or (k + 1) % 10 == 0 or k + 1 == len(cameras):
-            log("[lift] {} view {}/{}: {} Gaussians supported".format(space_id, k + 1, len(cameras),
-                                                                       stats["supported_gaussians"]))
+        getattr(log, "file", lambda m: None)("[lift] {} view {}/{} {}: {} Gaussians supported, valid pixels {:.3f}"
+                                             .format(space_id, k + 1, len(cameras), cam.image_name,
+                                                     stats["supported_gaussians"], stats["valid_pixel_fraction"]))
+        bar.set_postfix_str("view supports {} | covered {} | {}".format(
+            stats["supported_gaussians"], int((acc.Z > 0).sum()), memory_note()))
     meta = {"contributor_mode": "full", "feature_grid_mode": "patch_area", "aggregation": lc["aggregation"],
             "camera_order": [c.image_name for c in cameras],
             "min_view_support": lc["min_view_support"], "min_support": lc["min_support"],
             "min_views": lc["min_views"], "depth_confidence": bool(lc["depth_confidence"]),
             "robust": lc["robust"], "views": per_view}
-    field = acc.finalize(space_id, geometry_hash, camera_hash, lc["min_support"], lc["min_views"], meta)
+    with phase("[lift] {} finalize (in place)".format(space_id), log):
+        field = acc.finalize(space_id, geometry_hash, camera_hash, lc["min_support"], lc["min_views"], meta,
+                             in_place=lc["robust"] != "view_cosine")
+    log("[lift] {}: valid {} / {} Gaussians ({:.1%}); median views of valid {}".format(
+        space_id, int(field.valid.sum()), N, field.valid.mean() if N else 0.0,
+        float(np.median(field.n_views[field.valid])) if field.valid.any() else None))
 
     if lc["robust"] == "view_cosine":
         first = field

@@ -326,13 +326,19 @@ def _propose(dataset, out, cfg, semantic_id, images_subdir, resume, log):
     man["duplicate_images"] = [sorted(g) for g in groups.values() if len(g) > 1]
     man["feature_cache_image_check"] = cache_check
     os.makedirs(os.path.join(rdir, "views"), exist_ok=True)
+    from fruit3dgspp.progress import memory_note
     gen, computed, skipped, t_load = None, 0, 0, None
-    for v in progress(views, "[propose-regions] SAM", unit="view"):
+    log("[propose-regions] {} feature views -> {} (SAM {} points/side, crop layers {}){}".format(
+        len(views), rdir, mc["points_per_side"], mc["crop_n_layers"],
+        "; resume: finished views are kept" if resume else ""))
+    bar = progress(views, "[propose-regions] SAM", unit="view")
+    for v in bar:
         rec = man["views"].get(v)
         f = os.path.join(rdir, "views", image_stem(v) + ".npz")
         if resume and rec and rec["image_sha256"] == hashes[v] and os.path.exists(f) \
                 and sha256_file(f) == rec["file_sha256"]:
             skipped += 1
+            bar.set_postfix_str("computed {} | kept {}".format(computed, skipped))
             continue
         if gen is None:
             t0 = time.time()
@@ -349,10 +355,15 @@ def _propose(dataset, out, cfg, semantic_id, images_subdir, resume, log):
                            "proposals": len(masks), "dropped_below_min_area": int(dropped), "seconds": dt}
         computed += 1
         write_json(mpath, man)                                  # resumable after every view
-        log("[propose-regions] {}: {} proposals ({} below {} px) in {:.1f}s".format(
+        getattr(log, "file", log)("[propose-regions] {}: {} proposals ({} below {} px) in {:.1f}s".format(
             v, len(masks), dropped, mc["min_area_px"], dt))
+        bar.set_postfix_str("last {} proposals in {:.0f}s | computed {} | kept {} | {}".format(
+            len(masks), dt, computed, skipped, memory_note()))
     man["complete"] = sorted(man["views"]) == views
     man["model_load_seconds"] = t_load
+    log("[propose-regions] {} views computed, {} kept from a previous run, {} proposals in total{}".format(
+        computed, skipped, int(sum(r["proposals"] for r in man["views"].values())),
+        "" if man["complete"] else " (INCOMPLETE: rerun with --resume)"))
     write_json(mpath, man)
     return {"region_id": rid, "output_dir": os.path.abspath(rdir), "views": len(views), "computed": computed,
             "skipped": skipped, "proposals_total": int(sum(r["proposals"] for r in man["views"].values())),

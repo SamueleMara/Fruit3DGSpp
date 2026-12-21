@@ -34,6 +34,54 @@ class PromptAndPoolingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SC.fill_prompts({k: v for k, v in FAMILIES.items() if k != "wood"}, "lemon")
 
+    def test_multi_species_prompts_and_grouped_pooling(self):
+        """Several named species: one prompt group each; the target score is the best species' score."""
+        fam = {"background": ["sky"], "target_fruit": ["a {fruit}", "{fruit} fruit"], "leaf": ["a leaf"],
+               "wood": ["a branch"]}
+        self.assertEqual(SC.fruit_species("lemon, apricot,lemon"), ["lemon", "apricot"])
+        self.assertEqual(SC.fruit_species(["mango", "avocado"]), ["mango", "avocado"])
+        self.assertEqual(SC.species_slug("lemon,apricot"), "lemon-apricot")
+        for bad in ("lemon,fruit", ",", None):
+            with self.assertRaises(ValueError):
+                SC.fruit_species(bad)
+        flat = SC.fill_prompts(fam, "lemon,apricot")
+        self.assertEqual(flat["target_fruit"], ["a lemon", "lemon fruit", "a apricot", "apricot fruit"])
+        prompts = SC.all_prompts(flat)
+        idx = SC.family_index(fam, "lemon,apricot", prompts)
+        self.assertEqual(len(idx["target_fruit"]), 2)
+        self.assertEqual(len(idx["leaf"]), 1)
+        # a token matching only the apricot prompts: grouped target = apricot group's pooled score,
+        # a flat pool over all four target prompts would be lower by tau * log 2
+        cos = np.zeros((1, len(prompts)))
+        cos[0, [prompts.index("a apricot"), prompts.index("apricot fruit")]] = 0.3
+        S, _, _ = SC.text_probabilities(cos, idx, 0.05)
+        S_flat, _, _ = SC.text_probabilities(cos, {c: sum(idx[c], []) for c in SC.CLASS_NAMES}, 0.05)
+        self.assertAlmostEqual(S[0, 1], 0.3, places=9)
+        self.assertAlmostEqual(S_flat[0, 1], 0.3 + 0.05 * np.log((2 + 2 * np.exp(-0.3 / 0.05)) / 4), places=9)
+
+    def test_feature_scale_must_be_extracted_and_zero_shot(self):
+        from fruit3dgspp.config import load_config
+        self.assertEqual(load_config(None, [])["semantic_field"]["feature_scale"], 1)
+        c = load_config(None, ["features.scales=[1,4]", "semantic_field.feature_scale=4"])
+        self.assertEqual(c["semantic_field"]["feature_scale"], 4)
+        with self.assertRaises(ValueError):          # scale not extracted
+            load_config(None, ["semantic_field.feature_scale=4"])
+        with self.assertRaises(ValueError):          # a reference is scored on the global tokens only
+            load_config(None, ["features.scales=[1,4]", "semantic_field.feature_scale=4",
+                               "semantic_field.reference.mode=registered_view",
+                               "semantic_field.reference.source=x"])
+
+    def test_single_species_grouping_is_unchanged(self):
+        """One species: grouped index gives bit-identical scores to the flat index (ids/results unchanged)."""
+        rng = np.random.RandomState(0)
+        flat = SC.fill_prompts(FAMILIES, "lemon")
+        prompts = SC.all_prompts(flat)
+        cos = rng.uniform(-0.2, 0.4, (50, len(prompts)))
+        grouped = SC.family_index(FAMILIES, "lemon", prompts)
+        plain = {c: [prompts.index(p) for p in flat[c]] for c in SC.CLASS_NAMES}
+        for a, b in zip(SC.text_probabilities(cos, grouped, 0.01), SC.text_probabilities(cos, plain, 0.01)):
+            np.testing.assert_array_equal(a, b)
+
     def test_logmeanexp_is_count_normalised(self):
         """Duplicating a prompt does not change its class score (a sum-pool would grow by log 2)."""
         cos = np.array([[0.3, 0.1, 0.2]])

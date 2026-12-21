@@ -272,6 +272,15 @@ class McmExtractionTests(unittest.TestCase):
         lab = np.load(os.path.join(odir, "object_labels.npz"))
         self.assertTrue(np.all(lab["instance_id"][self.owner < 0] == -1))
         self.assertTrue(np.all(lab["semantic_class"][lab["instance_id"] >= 0] == 1))
+        # default light 3DGS exports: checkpoint records of the fruit / foreground classes only
+        from plyfile import PlyData
+        subs = read_json(os.path.join(odir, "objects.json"))["gaussian_subsets"]
+        for name, sel in (("fruit_only.ply", lab["semantic_class"] == 1),
+                          ("foreground_only.ply", np.isin(lab["semantic_class"], (1, 2, 3)))):
+            v = PlyData.read(os.path.join(odir, name)).elements[0].data
+            self.assertEqual(len(v), int(sel.sum()), name)
+            self.assertEqual(subs[name]["gaussians"], int(sel.sum()))
+            self.assertNotIn("gaussian_id", v.dtype.names)                  # original properties only
         rg = read_json(os.path.join(odir, "mcm", "regions_global.json"))
         self.assertEqual(rg["info"]["transitive_violations"], 0)
         self.assertIn("proposal-assisted", rg["info"]["note"])
@@ -287,6 +296,47 @@ class McmExtractionTests(unittest.TestCase):
         self.assertEqual(len(v["instance_id"]), self.N)
         self.assertEqual(len(os.listdir(os.path.join(odir, "mcm", "views"))), 2)
         self.assertTrue(frag)
+        # competitive region growing (backend mcm_grow) from the finished M2 extraction: parent cores are kept;
+        # geodesic arms: objects stay pure and every fruit's coverage may only grow. The local arm is the
+        # max-edge comparator of the spec: the touching pair has no hard (status 2) contact edge in this fixture,
+        # so its purity is measured and printed, not asserted (a local leak is a comparator result)
+        grown = {}
+        for arm, extra in (("G_geodesic", ["region_growth.mode=geodesic"]), ("G_local", ["region_growth.mode=local"]),
+                           ("G_geodesic_proto_prior", ["region_growth.prototype_count=1",
+                                                       "region_growth.use_mcm_prior=true",
+                                                       "region_growth.discover_seedless=true"])):
+            g = stage_object_extract(self.dataset, self.geometry, self.out,
+                                     self._cfg("object_segmentation.backend=mcm_grow",
+                                               "region_growth.seed_object_id={}".format(o["object_id"]), *extra),
+                                     s["semantic_id"])
+            self.assertEqual(g["status"], "DONE", (arm, g))
+            self.assertEqual(g["mask_files_opened"], [])
+            self.assertEqual(g["parent_object_id"], o["object_id"])
+            glab = np.load(os.path.join(g["output_dir"], "object_labels.npz"))
+            core = lab["instance_id"] >= 0
+            np.testing.assert_array_equal(glab["instance_id"][core], lab["instance_id"][core])
+            strict = arm != "G_local"
+            _, gown, gmixed = self._check_objects(g, arm, strict=strict)
+            if strict:
+                self.assertEqual(sorted(gown), [0, 1, 2])
+                for k in owners:
+                    self.assertGreaterEqual(gown[k][1], owners[k][1] - 1e-9, (arm, k))
+            ge = np.load(os.path.join(g["output_dir"], "growth", "graph_edges.npz"))
+            fin = glab["instance_id"]
+            same = (fin[ge["i"]] >= 0) & (fin[ge["i"]] == fin[ge["j"]])
+            self.assertFalse(np.any(same & (ge["status"] == 2) & ~(core[ge["i"]] & core[ge["j"]])), arm)
+            gl = np.load(os.path.join(g["output_dir"], "growth", "labels.npz"))
+            self.assertTrue(np.all(gl["final_instance"] == glab["instance_id"]))
+            man = read_json(os.path.join(g["output_dir"], "growth", "manifest.json"))
+            self.assertEqual(man["info"]["seedless_candidates_counted"], 0)
+            grown[arm] = {"coverage": {k: round(v[1], 3) for k, v in sorted(gown.items())}, "mixed_objects": gmixed}
+        print("[synthetic fixture, measured] parent M2 coverage {} -> grown {}".format(
+            {k: round(v[1], 3) for k, v in sorted(owners.items())}, grown))
+        with self.assertRaises(ValueError):                                       # a non-mcm parent is refused
+            stage_object_extract(self.dataset, self.geometry, self.out,
+                                 self._cfg("object_segmentation.backend=mcm_grow",
+                                           "region_growth.seed_object_id={}".format(j["object_id"])),
+                                 s["semantic_id"])
         # the old viewer loads the export unchanged
         import sys
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(

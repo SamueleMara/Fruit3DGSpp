@@ -118,6 +118,25 @@ class PatchContributionTests(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+class ViewRecordsChunkingTests(unittest.TestCase):
+
+    def test_gaussian_blocks_equal_one_block(self):
+        """view_records with tiny GPU row blocks equals one block (synthetic contributions, CPU tensors)."""
+        from fruit3dgspp.features.observations import view_records
+        rng = np.random.default_rng(2)
+        T, D, M = 30, 16, 4000
+        contrib = {"token": rng.integers(0, T, M), "gaussian": rng.integers(0, 700, M) * 3,
+                   "value": rng.random(M).astype(np.float32), "b": rng.random(T) + 0.5}
+        tok = rng.normal(size=(5, 6, D)).astype(np.float32)
+        a = view_records(contrib, tok, 0.3, device="cpu")
+        b = view_records(contrib, tok, 0.3, device="cpu", gpu_rows_bytes=4 * D * 3 * 17)   # 17 Gaussians / block
+        self.assertGreater(len(a["gaussian"]), 100)
+        for k in ("gaussian", "mass", "resp", "all_ids", "all_mass"):
+            np.testing.assert_array_equal(a[k], b[k], k)
+        np.testing.assert_allclose(b["features"], a["features"], rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(b["norm"], a["norm"], rtol=1e-5)
+
+
 class WeightedRowSumTests(unittest.TestCase):
 
     def test_chunked_equals_one_shot_value_and_gradient(self):

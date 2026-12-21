@@ -226,6 +226,33 @@ class ObjectExtractionStageTests(unittest.TestCase):
         self.assertEqual(b["status"], "BLOCKED")
         self.assertIn("encode-classes --class-set semantic_field", b["reason"])
 
+    def test_zero_shot_on_a_finer_feature_scale(self):
+        """semantic_field.feature_scale=2 scores the ".local2" lifted field with the (scale-free) text vectors."""
+        from fruit3dgspp import reconstruction as R
+        from fruit3dgspp.contracts import GaussianFeatureField
+        from fruit3dgspp.features.encoders import VISUAL_SPACE_ID, scale_space_id
+        from fruit3dgspp.io import read_lifted_field, write_lifted_field
+        from fruit3dgspp.object_extraction import load_semantic, stage_semantic_fit
+        g_hash, c_hash = R.geometry_hash(self.gs), R.cameras_hash(self.cams)
+        base = read_lifted_field(self.out, VISUAL_SPACE_ID)
+        F2 = np.array(base.features, np.float32)[:, [1, 0] + list(range(2, base.features.shape[1]))]  # fruit <-> leaf
+        local = scale_space_id(VISUAL_SPACE_ID, 2)
+        write_lifted_field(self.out, GaussianFeatureField(F2, base.support, base.n_views, base.dispersion, base.valid,
+                                                          local, g_hash, c_hash, meta=dict(base.meta),
+                                                          best_view=base.best_view))
+        r = stage_semantic_fit(self.dataset, self.geometry, self.out,
+                               self._cfg("features.scales=[1,2]", "semantic_field.feature_scale=2"))
+        self.assertEqual(r["status"], "DONE", r)
+        sem, rec = load_semantic(self.out, r["semantic_id"])
+        self.assertEqual(rec["space_id"], local)
+        ok = self.valid
+        # the swapped local field decides: fruit Gaussians come out leaf, leaf Gaussians fruit
+        self.assertGreater(np.mean(sem["class"][ok & self.is_fruit] == 2), 0.95)
+        self.assertGreater(np.mean(sem["class"][ok & ~self.is_fruit] == 1), 0.95)
+        g = stage_semantic_fit(self.dataset, self.geometry, self.out, self._cfg("features.scales=[1,2]"))
+        self.assertEqual(load_semantic(self.out, g["semantic_id"])[1]["space_id"], VISUAL_SPACE_ID)
+        self.assertNotEqual(g["semantic_id"], r["semantic_id"])
+
     def test_one_shot_head_render_loss_and_objects(self):
         from fruit3dgspp import reconstruction as R
         from fruit3dgspp.object_extraction import load_semantic, stage_evaluate_3d, stage_object_extract, \

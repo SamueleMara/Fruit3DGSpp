@@ -34,15 +34,18 @@ Stages and the environment each runs in (see notes/fruit3dgspp_implementation_st
   propose-regions    SAM     class-agnostic SAM1 region proposals of the feature views of --semantic-id (MCM
                              integration; any env with torch + torchvision + segment_anything, e.g. via
                              mcm.sam_repo) -> <out>/regions/<id>; then object-extract --backend mcm
-                             --region-id <id> (proposal-assisted, annotation-free; not mask-free)
+                             --region-id <id> (proposal-assisted, annotation-free; not mask-free); then
+                             optionally object-extract --backend mcm_grow --seed-object-id <obj_mcm id>
+                             (competitive region growing of the mcm cores over the stored surface graph)
   evaluate-3d        any     3D metrics of an extraction against an independent 3D reference (--reference-3d),
                              otherwise NOT_EVALUATED -> <out>/objects/<id>/metrics_3d.json
   run                legacy  lift -> [optimize] -> [compress] -> query -> instances -> visualize
                              (features and text embeddings must exist; optional stages only when enabled)
 
-Artifact ids: --semantic-id / --region-id / --object-id accept `latest` wherever they name an EXISTING
+Artifact ids: --semantic-id / --region-id / --seed-object-id / --object-id accept `latest` wherever they name an EXISTING
 artifact (the newest finished one in --out; regions: covering the field's feature views; evaluate-3d objects:
-of --semantic-id / --backend when given). The chosen id is printed to stderr.
+of --semantic-id / --backend when given; --seed-object-id: the newest mcm extraction of --semantic-id).
+The chosen id is printed to stderr.
 
 Examples:
   python run_fruit3dgspp.py extract --config configs/fruit3dgspp/default.yaml --dataset D --out R
@@ -67,6 +70,8 @@ Examples:
       --semantic-id latest --resume
   python run_fruit3dgspp.py object-extract --config configs/fruit3dgspp/mcm.yaml --dataset D --geometry M \
       --out R --semantic-id latest --region-id latest [--backend joint]
+  python run_fruit3dgspp.py object-extract --config configs/fruit3dgspp/region_growth.yaml --dataset D \
+      --geometry M --out R --semantic-id latest --seed-object-id latest [--set region_growth.mode=local]
   python run_fruit3dgspp.py evaluate-3d --out R --object-id latest [--reference-3d GT3D]
 """
 
@@ -122,7 +127,8 @@ def parse_args(argv=None):
     p.add_argument("--dims", nargs="+", type=int, help="PCA sizes for compress (default features.compression_dim)")
     p.add_argument("--class-set", default="semantic_debugger", choices=("semantic_debugger", "semantic_field"),
                    help="encode-classes: prompt families to encode")
-    p.add_argument("--fruit-type", help="semantic-fit / encode-classes: species (sets semantic_field.fruit_type)")
+    p.add_argument("--fruit-type", help="semantic-fit / encode-classes: species, or several comma-separated for "
+                   "a multi-species scene, e.g. lemon,apricot,peach (sets semantic_field.fruit_type)")
     p.add_argument("--mode", choices=("zero-shot", "one-shot"), help="semantic-fit: zero-shot text field, or one "
                    "labelled reference (registered view: prototypes + head + rendered loss; other image: prototypes "
                    "+ token head only)")
@@ -135,8 +141,11 @@ def parse_args(argv=None):
                    "field to use (id or `latest`); evaluate-3d: restricts --object-id latest to this field")
     p.add_argument("--region-id", help="object-extract (backend mcm): propose-regions cache to use (id or `latest`, "
                    "sets mcm.region_id)")
+    p.add_argument("--seed-object-id", help="object-extract (backend mcm_grow): the finished mcm extraction whose "
+                   "objects are grown (id or `latest`, sets region_growth.seed_object_id)")
     p.add_argument("--backend", help="object-extract: segmentation backend (sets object_segmentation.backend: "
-                   "legacy_cc | boundary_cc | graph_cut | joint | mcm); evaluate-3d: restricts --object-id latest")
+                   "legacy_cc | boundary_cc | graph_cut | joint | mcm | mcm_grow); evaluate-3d: restricts "
+                   "--object-id latest")
     p.add_argument("--object-id", help="object-extract: id to assign; evaluate-3d: the extraction (id or `latest`)")
     p.add_argument("--reference-3d", help="evaluate-3d: independent 3D reference folder (evaluation.load_gt layout)")
     p.add_argument("--views", type=int, default=4, help="cameras rendered by visualize")
@@ -197,6 +206,10 @@ def resolve_ids(args):
             args.region_id = run_ids.resolve(args.out, "regions", args.region_id, semantic_id=args.semantic_id,
                                              flag="--region-id")
             extra.append("mcm.region_id={}".format(args.region_id))
+        if args.seed_object_id:
+            args.seed_object_id = run_ids.resolve(args.out, "objects", args.seed_object_id,
+                                                  semantic_id=args.semantic_id, backend="mcm", flag="--seed-object-id")
+            extra.append("region_growth.seed_object_id={}".format(args.seed_object_id))
         if args.object_id and cmd == "evaluate-3d":
             args.object_id = run_ids.resolve(args.out, "objects", args.object_id, semantic_id=args.semantic_id,
                                              backend=args.backend, flag="--object-id")
@@ -230,6 +243,9 @@ def main(argv=None):
     if args.region_id and cfg["object_segmentation"]["backend"] != "mcm":
         raise SystemExit("--region-id is used only by object-extract with backend mcm (config backend: {})".format(
             cfg["object_segmentation"]["backend"]))
+    if args.seed_object_id and cfg["object_segmentation"]["backend"] != "mcm_grow":
+        raise SystemExit("--seed-object-id is used only by object-extract with backend mcm_grow (config backend: "
+                         "{})".format(cfg["object_segmentation"]["backend"]))
 
     missing = [n for n in NEEDS[args.command] if not getattr(args, n)]
     if missing:

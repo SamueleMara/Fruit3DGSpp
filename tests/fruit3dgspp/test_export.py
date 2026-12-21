@@ -38,6 +38,19 @@ class ExportTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
+    def test_light_subsets_keep_original_records_only(self):
+        from fruit3dgspp.export import write_gaussian_subsets
+        fruit, fg = self.labels == 1, self.labels >= 0
+        r = write_gaussian_subsets(self.ply, self.tmp, [("fruit_only.ply", fruit), ("foreground_only.ply", fg)])
+        src = PlyData.read(self.ply).elements[0].data
+        for name, m in (("fruit_only.ply", fruit), ("foreground_only.ply", fg)):
+            got = PlyData.read(r[name]["path"]).elements[0].data
+            self.assertEqual(got.dtype.names, src.dtype.names)              # no appended properties
+            np.testing.assert_array_equal(got, src[m])                       # same records, checkpoint order
+            self.assertEqual(r[name]["gaussians"], int(m.sum()))
+        with self.assertRaises(ValueError):
+            write_gaussian_subsets(self.ply, self.tmp, [("bad.ply", fruit[:10])])
+
     def test_full_scene_kept_in_order_with_ids_and_boxes(self):
         from fruit3dgspp.export import instance_records, write_instances_json, write_labeled_plys
         n = len(self.means)

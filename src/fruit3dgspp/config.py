@@ -53,7 +53,8 @@ CHOICES = {
     ("semantic_field", "reference", "label_format"): ("indexed_png", "binary_target"),
     ("semantic_field", "prototypes", "reduce"): ("logmeanexp", "max", "mean"),
     ("semantic_field", "head", "mode"): ("none", "token", "token_render"),
-    ("object_segmentation", "backend"): ("legacy_cc", "boundary_cc", "graph_cut", "joint", "mcm"),
+    ("object_segmentation", "backend"): ("legacy_cc", "boundary_cc", "graph_cut", "joint", "mcm", "mcm_grow"),
+    ("region_growth", "mode"): ("local", "geodesic"),
     ("mcm", "sam_model_type"): ("vit_h", "vit_l", "vit_b"),
     ("mcm", "observability"): ("contribution", "front_depth"),
     ("instances", "method"): ("connected_components", "hdbscan_spatial", "hdbscan_joint",
@@ -349,7 +350,7 @@ DEFAULTS = {
     # object-extraction plan). Separate from the binary query and the 3-class debugger; never a default of
     # any other stage. Class ids: background 0, target_fruit 1, leaf 2, wood 3; prediction unknown -1.
     "semantic_field": {
-        "fruit_type": "",             # species (required, e.g. lemon); fills "{fruit}" in the prompts
+        "fruit_type": "",             # species (required, e.g. lemon; several: lemon,apricot,peach); fills "{fruit}"
         "prompts": {                  # encoded verbatim (encode-classes --class-set semantic_field)
             "target_fruit": ["{fruit}", "{fruit} fruit", "{fruit} growing on a tree"],
             "leaf": ["plant leaf", "green tree foliage", "leaf surface"],
@@ -401,6 +402,10 @@ DEFAULTS = {
             "patience": 5,                # evaluations without improvement before stopping
         },
         "view_voting": True,          # per-view class votes of the retained observations
+        # Extraction scale of the dino.txt-aligned token field that is scored against the text (must be in
+        # features.scales). 1 = the global 16 px tokens; s > 1 = the tiled ".local<s>" field (16/s px tokens,
+        # same frozen token space, so the same text vectors apply). Zero-shot only (a reference needs 1).
+        "feature_scale": 1,
         "colors": {"background": [150, 150, 150], "target_fruit": [255, 170, 0], "leaf": [40, 170, 60],
                    "wood": [130, 82, 45], "unknown": [230, 0, 230]},
     },
@@ -418,7 +423,7 @@ DEFAULTS = {
         "reference_boundary": True,   # registered reference labels add the "ref" cue on reference-visible edges
     },
     "object_segmentation": {
-        "backend": "graph_cut",       # legacy_cc | boundary_cc (P6a) | graph_cut (P6b) | joint (P7) | mcm (opt-in)
+        "backend": "graph_cut",       # legacy_cc | boundary_cc (P6a) | graph_cut (P6b) | joint (P7) | mcm / mcm_grow (opt-in)
         "lambda": 1.0,                # Potts weight on the affinity
         "half_views": 2.0,            # reliability r = n / (n + half_views)
         "p_floor": 1e-4,
@@ -431,6 +436,37 @@ DEFAULTS = {
         "min_object_gaussians": 30,   # components / objects with fewer Gaussians are unresolved (not dropped)
         "legacy_k_neighbors": 16,     # legacy_cc graph (semantic-graph settings of the old baseline)
         "legacy_radius_factor": 3.0,
+    },
+    # Competitive region growing from a finished mcm extraction (reasoning.seeded_region_growth,
+    # object-extract backend mcm_grow). Initial hypotheses, not calibrated thresholds.
+    "region_growth": {
+        "seed_object_id": "",         # parent obj_mcm_* (or latest: newest mcm extraction of the same field)
+        "mode": "geodesic",           # local (synchronous frontier) | geodesic (per-label Dijkstra)
+        "max_relative_gap": 1.2,      # d_ij = ||mu_i - mu_j|| / min(h_i, h_j) gate
+        "min_edge_affinity": 0.15,    # a = exp(-L) below this: not traversable
+        "sigma_spatial": 1.0,
+        "use_dino": True,             # C_f from the stored graph cue v = 1 - cos(DINOv3)
+        "sigma_dino": 0.20,
+        "use_covariance": True,       # C_m from the capped-covariance gap d_M
+        "sigma_mahalanobis": 3.0,
+        "use_plane": True,
+        "sigma_plane": 1.0,
+        "respect_boundaries": True,   # hard (status 2) edges are vetoes, weak (1) add weak_boundary_penalty
+        "weak_boundary_penalty": 0.5,
+        "local_min_score": 0.25,
+        "local_margin": 0.10,
+        "max_rounds": 100,
+        "max_path_cost": 30.0,        # geodesic budget D_max (local-spacing units x (1 + L))
+        "geodesic_margin": 0.10,
+        "geodesic_max_score": 1.0,
+        "prototype_count": 1,         # 0 disables; up to 4 spherical k-means centroids of the seed features
+        "prototype_weight": 0.25,
+        "use_mcm_prior": False,
+        "mcm_prior_weight": 0.15,
+        "shape_refinement": False,    # RG5c: not implemented in this version (true is refused)
+        "discover_seedless": False,   # RG6 candidate discovery (reported, never counted)
+        "promote_seedless": False,    # not implemented in this version (true is refused)
+        "export_debug": True,         # growth/graph_edges.npz and growth PLYs
     },
     "objects": {                      # Phase V (reasoning.fruit_objects)
         "fragment_scale": 0.5,
@@ -639,14 +675,41 @@ def validate(cfg):
                          "(an external image never enters a rendered loss)")
     if sf["head"]["mode"] != "none" and ref["mode"] == "none":
         raise ValueError("semantic_field.head needs a reference (mode registered_view or external_prototypes)")
+    if sf["feature_scale"] not in cfg["features"]["scales"]:
+        raise ValueError("semantic_field.feature_scale {} must be one of features.scales {}".format(
+            sf["feature_scale"], cfg["features"]["scales"]))
+    if sf["feature_scale"] != 1 and ref["mode"] != "none":
+        raise ValueError("semantic_field.feature_scale > 1 is zero-shot only: a reference is scored on the "
+                         "global (scale 1) tokens")
     if sf["temperature"] < 0 or sf["pooling_temperature"] < 0 or sf["prototypes"]["temperature"] <= 0:
         raise ValueError("semantic_field temperatures must be >= 0 (prototype temperature > 0)")
     if set(cfg["object_graph"]["affinity_weights"]) - {"m", "v", "rgb", "plane", "k"}:
         raise ValueError("object_graph.affinity_weights keys must be among m, v, rgb, plane, k")
     _validate_mcm(cfg["mcm"])
+    _validate_region_growth(cfg["region_growth"])
     if cfg["features"]["compression"] == "pca" and cfg["features"]["compression_dim"] < 1:
         raise ValueError("features.compression_dim must be >= 1 for PCA")
     return cfg
+
+
+def _validate_region_growth(rg):
+    """Ranges of the region_growth section; switches not implemented in this version are refused."""
+    def is_int(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+    bad = [k for k in ("max_relative_gap", "sigma_spatial", "sigma_dino", "sigma_mahalanobis", "sigma_plane",
+                       "max_path_cost", "geodesic_max_score") if not rg[k] > 0]
+    bad += [k for k in ("min_edge_affinity", "local_min_score") if not 0.0 <= rg[k] <= 1.0]
+    bad += [k for k in ("weak_boundary_penalty", "local_margin", "geodesic_margin", "prototype_weight",
+                        "mcm_prior_weight") if not rg[k] >= 0]
+    if not is_int(rg["max_rounds"]) or rg["max_rounds"] < 1:
+        bad.append("max_rounds")
+    if not is_int(rg["prototype_count"]) or not 0 <= rg["prototype_count"] <= 4:
+        bad.append("prototype_count (0..4)")
+    if bad:
+        raise ValueError("region_growth settings out of range: {}".format(", ".join(bad)))
+    for k in ("shape_refinement", "promote_seedless"):
+        if rg[k]:
+            raise ValueError("region_growth.{} is not implemented in this version".format(k))
 
 
 def _validate_mcm(mc):

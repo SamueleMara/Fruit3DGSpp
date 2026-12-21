@@ -3,6 +3,7 @@
 Contributor lists, signatures, visibilities and descriptors are hand-made fixtures; the CPU transpose is the
 production reference features.lifting.lift_reference_cpu. Nothing here is a result.
 """
+import os
 import unittest
 
 import numpy as np
@@ -104,6 +105,53 @@ def _run(spec, N, Z, VIS, sem_class=None, mc_over=None, sc_over=None, valid=None
         np.ones(N, bool) if valid is None else valid, np.ones(N) if p_t is None else p_t,
         assoc["cluster_voting_views"], mc, sc)
     return table, assoc, votes, inst, reason, origin, info
+
+
+class StreamedContributionTests(unittest.TestCase):
+
+    def _scene(self, seed, N=300, V=5):
+        """Random SYNTHETIC views: supported Gaussians split into 6 regions of random class (fixture)."""
+        rng = np.random.default_rng(seed)
+        Z = np.where(rng.random((V, N)) < 0.8, rng.random((V, N)) * 2, 0.0).astype(np.float32)
+        lab = rng.integers(-1, 6, N)                       # one surface label per Gaussian, shared by the views
+        views = []
+        for v in range(V):
+            sup = np.nonzero(Z[v] > 0)[0]
+            sigs = [(sup[lab[sup] == r], Z[v][sup[lab[sup] == r]] * 0.9) for r in range(6)]
+            d = rng.normal(size=(6, 8)).astype(np.float32)
+            views.append({"signatures": sigs, "classes": [int(c) for c in rng.choice([-1, 0, 1, 1, 2], 6)],
+                          "descriptors": list(d / np.linalg.norm(d, axis=1, keepdims=True)), "purity": [1.0] * 6})
+        return views, Z
+
+    def test_streamed_spilled_equals_dense(self):
+        """ViewContributions (sparse, spilled to disk, observability derived from z) gives the association and
+        votes of the dense [V, N] arrays exactly, and observed counts match observed_views."""
+        import shutil
+        import tempfile
+        mc, _ = _cfg()
+        mc = dict(mc, min_shared_gaussians=1, min_common_fraction=0.2)
+        for seed in range(4):
+            views, Z = self._scene(seed)
+            VIS = MI.observed_views(Z, mc["signature_min_fraction"])
+            d = tempfile.mkdtemp()
+            try:
+                vc = MI.ViewContributions(Z.shape[1], fmin=mc["signature_min_fraction"], spill_dir=d)
+                for v in range(len(Z)):
+                    vc.add_view(Z[v].astype(np.float64))
+                self.assertEqual(len(os.listdir(d)), 2 * len(Z))
+                t0, t1 = MI.RegionTable(views, Z.shape[1], Z), MI.RegionTable(views, Z.shape[1], vc)
+                a0, a1 = MI.associate(t0, Z, VIS, mc), MI.associate(t1, vc, None, mc)
+                for k in a0["edges"]:
+                    np.testing.assert_array_equal(np.asarray(a0["edges"][k]), np.asarray(a1["edges"][k]), k)
+                np.testing.assert_array_equal(a0["cluster"], a1["cluster"])
+                v0 = MI.vote(t0, Z, VIS, a0["cluster"], a0["ambiguous"], mc)
+                v1 = MI.vote(t1, vc, None, a1["cluster"], a1["ambiguous"], mc)
+                for k in v0:
+                    np.testing.assert_array_equal(v0[k], v1[k], k)
+                self.assertEqual([vc.observed_count(v) for v in range(len(Z))], VIS.sum(1).tolist())
+                self.assertGreater(int((a0["edges"]["status"] == 1).sum()), 0)
+            finally:
+                shutil.rmtree(d)
 
 
 class AssociationTests(unittest.TestCase):
@@ -267,3 +315,109 @@ class VotingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VectorisedAssociationTests(unittest.TestCase):
+    """The vectorised association (pruned cannot-links, CSR union-find) against the pre-2026-12-21 per-pair
+    reference kept verbatim in _mcm_reference (SYNTHETIC random scenes; nothing here is a result)."""
+
+    @staticmethod
+    def _scene(seed, V=6, K=7, per=40):
+        """K fruits of `per` Gaussians plus clutter; each view sees a random subset and splits / merges them."""
+        rng = np.random.default_rng(seed)
+        N = K * per + 60
+        Z = np.where(rng.random((V, N)) < 0.85, 0.2 + rng.random((V, N)), 0.0).astype(np.float32)
+        proto = rng.normal(size=(K, 8))
+        views = []
+        for v in range(V):
+            seen = [k for k in range(K) if rng.random() < 0.75]
+            rng.shuffle(seen)
+            sigs, classes, descs = [], [], []
+            used = np.zeros(N, bool)
+            while seen:
+                k = seen.pop()
+                g = np.arange(k * per, (k + 1) * per)
+                r = rng.random()
+                if r < 0.2 and seen:                              # two touching fruits merged in this view
+                    k2 = seen.pop()
+                    g = np.concatenate([g, np.arange(k2 * per, (k2 + 1) * per)])
+                    parts = [g]
+                elif r < 0.4:                                     # fruit split into two pieces
+                    parts = [g[:per // 2], g[per // 2:]]
+                elif r < 0.5:                                     # small fragment only
+                    parts = [g[: per // 4]]
+                else:
+                    parts = [g]
+                for gg in parts:
+                    gg = gg[(Z[v, gg] > 0) & ~used[gg]]
+                    if len(gg) == 0:
+                        continue
+                    used[gg] = True
+                    sigs.append((gg, Z[v, gg] * 0.9))
+                    classes.append(int(rng.choice([1, 1, 1, 1, -1, 2])))
+                    d = proto[k] + rng.normal(scale=0.3, size=8)
+                    descs.append(d / np.linalg.norm(d))
+            views.append({"signatures": sigs, "classes": classes, "descriptors": descs,
+                          "purity": [float(rng.choice([1.0, 1.0, 0.3]))] * len(sigs)})
+        return views, Z
+
+    def test_matches_reference_on_random_scenes(self):
+        import _mcm_reference as REF
+        mc, _ = _cfg()
+        mc = dict(mc, min_shared_gaussians=2)
+        checked = {"cannot_kept": 0, "cannot_dropped": 0, "blocked": 0, "composite": 0}
+        for seed in range(12):
+            views, Z = self._scene(seed)
+            VIS = MI.observed_views(Z, mc["signature_min_fraction"])
+            table = MI.RegionTable(views, Z.shape[1], Z)
+            new, ref = MI.associate(table, Z, VIS, mc), REF.associate(table, Z, VIS, mc)
+            for k in ("cluster", "ambiguous", "composite"):
+                np.testing.assert_array_equal(new[k], ref[k], "seed {} {}".format(seed, k))
+            self.assertEqual(new["n_clusters"], ref["n_clusters"])
+            self.assertEqual(new["cluster_voting_views"], ref["cluster_voting_views"])
+            re, ne = ref["edges"], new["edges"]
+            self.assertEqual(ne["unknown_pairs_without_shared_support"], re["unknown_pairs_without_shared_support"])
+            # expected edges: the reference's, minus cannot-links between positive-edge components
+            from scipy.sparse import coo_matrix
+            from scipy.sparse.csgraph import connected_components
+            p = np.isin(re["status"], (1, 7, 8))
+            _, comp = connected_components(coo_matrix((np.ones(int(p.sum())), (re["a"][p], re["b"][p])),
+                                                      shape=(table.n, table.n)), directed=False)
+            drop = (re["status"] == 2) & (comp[re["a"]] != comp[re["b"]])
+            self.assertEqual(ne["cannot_links_between_components"], int(drop.sum()))
+            for k in ("a", "b", "status"):
+                np.testing.assert_array_equal(ne[k], re[k][~drop], "seed {} {}".format(seed, k))
+            for k in MI._EDGE_FLOAT_COLS:
+                # cosines are float32 dot products: one matrix product instead of per-pair np.dot rounds
+                # differently by <= ~1e-7 (it enters the score); every other cue is computed identically
+                tol = 1e-6 if k in ("cosine", "score") else 1e-12
+                np.testing.assert_allclose(ne[k], re[k][~drop], rtol=0, atol=tol, equal_nan=True,
+                                           err_msg="seed {} {}".format(seed, k))
+            checked["cannot_kept"] += int((ne["status"] == 2).sum())
+            checked["cannot_dropped"] += int(drop.sum())
+            checked["blocked"] += int((ne["status"] == 7).sum())
+            checked["composite"] += int(new["composite"].sum())
+        # the fixtures exercise every branch that the pruning and the CSR union-find touch
+        self.assertTrue(all(v > 0 for v in checked.values()), checked)
+
+    def test_union_find_matches_reference(self):
+        import _mcm_reference as REF
+        rng = np.random.default_rng(0)
+        for _ in range(30):
+            n = 40
+            E = rng.integers(10, 80)
+            a, b = rng.integers(0, n, E), rng.integers(0, n, E)
+            m = a != b
+            a, b = a[m], b[m]
+            score = np.round(rng.random(len(a)), 2)              # ties exercise the (a, b) tie-break
+            C = rng.integers(0, 25)
+            ca, cb = rng.integers(0, n, C), rng.integers(0, n, C)
+            mm = ca != cb
+            r1 = MI.constrained_union_find(n, a, b, score, ca[mm], cb[mm], 0.05)
+            r0 = REF.constrained_union_find(n, a, b, score, ca[mm], cb[mm], 0.05)
+            # same partition (representatives may differ), statuses, ambiguity, blocked edges
+            self.assertEqual(len(set(zip(r0[0].tolist(), r1[0].tolist()))), len(set(r0[0].tolist())))
+            self.assertEqual(len(set(r0[0].tolist())), len(set(r1[0].tolist())))
+            np.testing.assert_array_equal(r0[1], r1[1])
+            np.testing.assert_array_equal(r0[2], r1[2])
+            self.assertEqual(list(r0[3]), list(r1[3]))

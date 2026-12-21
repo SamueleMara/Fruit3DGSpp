@@ -202,6 +202,35 @@ def write_object_plys(checkpoint_ply, out_dir, fields, object_ids):
     return p_scene, paths
 
 
+def write_gaussian_subsets(checkpoint_ply, out_dir, subsets):
+    """Light, viewer-ready 3DGS PLYs of Gaussian subsets of the frozen checkpoint.
+
+    Each file holds the checkpoint's own vertex records of the selected Gaussians, in checkpoint order, with
+    exactly the original 3DGS properties (position, normals, SH, opacity, scale, rotation) and nothing
+    appended, so any 3DGS viewer loads it like the trained model. The checkpoint is read once.
+
+    Args:
+        checkpoint_ply: frozen checkpoint PLY (never modified).
+        out_dir: destination folder.
+        subsets: list of (file name, [N] bool mask).
+
+    Returns:
+        {file name: {"path", "gaussians", "bytes"}}.
+    """
+    from plyfile import PlyData, PlyElement
+    v = PlyData.read(checkpoint_ply).elements[0].data
+    os.makedirs(out_dir, exist_ok=True)
+    out = {}
+    for name, mask in subsets:
+        mask = np.asarray(mask, bool)
+        if len(mask) != len(v):
+            raise ValueError("{}: mask has {} rows, checkpoint has {} Gaussians".format(name, len(mask), len(v)))
+        p = os.path.join(out_dir, name)
+        PlyData([PlyElement.describe(v[mask], "vertex")]).write(p)
+        out[name] = {"path": os.path.abspath(p), "gaussians": int(mask.sum()), "bytes": os.path.getsize(p)}
+    return out
+
+
 def write_edge_ply(path, points, i, j, edge_fields, point_fields=()):
     """Debug graph: vertices (centres) + edges (vertex1, vertex2, per-edge fields), readable as a line set."""
     from plyfile import PlyData, PlyElement
