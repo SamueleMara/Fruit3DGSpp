@@ -476,10 +476,14 @@ class ViewEvidence(object):
     F_tok: [T, D] L2-normalised cached tokens; footprint: [T] render pixels per token; depth: robustly
     normalised rendered depth in [0, 1] (NaN = unreliable); depth_grad: its gradient magnitude (NaN =
     no evidence) or None; edge: LoG edge map of the RGB image in [0, 1].
+    logp_tok: optional [T, 4] log class probabilities of the view's OWN tokens under the semantic field's text
+    scorer (mcm.proposal_score_mode direct_and_rendered); None = rendered evidence only (baseline).
+    direct_half: effective pure tokens at which the direct confidence is 1/2.
     """
 
-    def __init__(self, num, K, U, tok, F_tok, edge, depth=None, depth_grad=None):
+    def __init__(self, num, K, U, tok, F_tok, edge, depth=None, depth_grad=None, logp_tok=None, direct_half=4.0):
         self.num, self.K, self.U = num, K, U
+        self.logp_tok, self.direct_half = logp_tok, float(direct_half)
         self.tok = tok
         self.F_tok = F_tok
         self.footprint = np.bincount(tok[tok >= 0].ravel(), minlength=len(F_tok)) if F_tok is not None else None
@@ -550,10 +554,70 @@ def region_stats(m, ev):
             desc = (v / n).astype(np.float32) if n > 0 else None
             purity = float((cnt * (cnt / np.maximum(ev.footprint[ids], 1))).sum() / cnt.sum())
     st.update(descriptor=desc, token_purity=purity, token_pixels=tok_px)
+    if getattr(ev, "logp_tok", None) is not None:
+        st.update(direct_evidence(st, t if ev.F_tok is not None else np.zeros(0, np.int64), ev))
     d = ev.depth[sl][M_] if ev.depth is not None else np.zeros(0)
     d = d[np.isfinite(d)]
     st.update(mean_depth=float(d.mean()) if d.size else None, depth_frac=float(d.size) / max(area, 1))
     return st
+
+
+def direct_evidence(st, t, ev):
+    """Direct 2D class evidence of a region from its own tokens, fused with the rendered evidence (opt-in M3).
+
+    t: token index of every region pixel with a valid token. Token k touched by c_k region pixels with footprint
+    a_k gets weight c_k (c_k / a_k) (covered pixels x token purity): mixed boundary tokens count less, a small
+    fruit without an interior still gets soft weight, never a zero vector. Pooled TOKEN log-probabilities
+    (log of the weighted geometric mean; documented choice: pooling logits keeps each token's own decision, a
+    pooled descriptor would re-mix the region's background into one feature):
+        l_2d = sum_k w_k log p_k / sum_k w_k,  n_pure = sum_k c_k / a_k (effective whole tokens),
+        conf_2d = purity * n_pure / (n_pure + direct_half),   conf_3d = known_frac (rendered known coverage).
+    The two are complementary, not independent (the 3D field was lifted from the same tokens): a convex pool
+    of class-centred logits, q = softmax((conf_3d l_3d + conf_2d l_2d) / (conf_3d + conf_2d)). The rendered q,
+    direct q and fused q are kept separately; the fused one decides (winner / margin), so a region whose two
+    evidences disagree gets a small margin (not confident) instead of a silent override.
+
+    Returns dict q (fused), q_rendered, q_direct, conf_direct, conf_rendered, n_pure_tokens, direct_rendered_
+    disagree, winner, margin.
+    """
+    from fruit3dgspp.reasoning.multiscale_semantics import centred_logprob
+    q3 = np.asarray(st["q"], np.float64)
+    out = {"q_rendered": q3, "q_direct": np.full(4, np.nan), "conf_direct": 0.0,
+           "conf_rendered": float(st["known_frac"]), "n_pure_tokens": 0.0, "direct_rendered_disagree": False}
+    if t.size:
+        ids, cnt = np.unique(t, return_counts=True)
+        frac = cnt / np.maximum(ev.footprint[ids], 1)
+        w = cnt * frac
+        lp = ev.logp_tok[ids]
+        ok = np.all(np.isfinite(lp), axis=1) & (w > 0)
+        if ok.any():
+            l2 = (w[ok, None] * lp[ok]).sum(0) / w[ok].sum()
+            q2 = np.exp(l2 - l2.max())
+            out["q_direct"] = q2 / q2.sum()
+            n_pure = float(frac[ok].sum())
+            out["n_pure_tokens"] = n_pure
+            out["conf_direct"] = float(st["token_purity"] * n_pure / (n_pure + ev.direct_half))
+    c3, c2 = out["conf_rendered"] if np.all(np.isfinite(q3)) else 0.0, out["conf_direct"]
+    if c3 + c2 <= 0:
+        q = np.full(4, np.nan)
+    else:
+        L = np.zeros(4)
+        if c3 > 0:
+            L += c3 * centred_logprob(q3[None])[0]
+        if c2 > 0:
+            L += c2 * centred_logprob(out["q_direct"][None])[0]
+        L /= (c3 + c2)
+        q = np.exp(L - L.max())
+        q /= q.sum()
+    if np.all(np.isfinite(q3)) and np.all(np.isfinite(out["q_direct"])):
+        out["direct_rendered_disagree"] = bool(np.argmax(q3) != np.argmax(out["q_direct"]))
+    out["q"] = q
+    if np.all(np.isfinite(q)):
+        order = np.argsort(-q, kind="stable")
+        out.update(winner=int(order[0]), margin=float(q[order[0]] - q[order[1]]))
+    else:
+        out.update(winner=-1, margin=0.0)
+    return out
 
 
 def confident(st, mc, min_margin):
@@ -799,4 +863,16 @@ def region_record(r, local_id):
             "q": [None if not np.isfinite(v) else float(v) for v in s["q"]], "known_frac": s["known_frac"],
             "alpha_frac": s["alpha_frac"], "winner": s["winner"], "margin": s["margin"], "class": int(r.cls),
             "token_purity": s["token_purity"], "token_pixels": s["token_pixels"], "mean_depth": s["mean_depth"],
-            "sam_quality": r.quality}
+            "sam_quality": r.quality, **_direct_record(s)}
+
+
+def _direct_record(s):
+    """JSON fields of the direct / rendered / fused region evidence (empty in the baseline rendered mode)."""
+    if "q_direct" not in s:
+        return {}
+
+    def js(q):
+        return [None if not np.isfinite(v) else float(v) for v in q]
+    return {"q_rendered": js(s["q_rendered"]), "q_direct": js(s["q_direct"]), "q_fused": js(s["q"]),
+            "conf_direct": s["conf_direct"], "conf_rendered": s["conf_rendered"],
+            "n_pure_tokens": s["n_pure_tokens"], "direct_rendered_disagree": s["direct_rendered_disagree"]}

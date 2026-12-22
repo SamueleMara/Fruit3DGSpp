@@ -57,6 +57,9 @@ CHOICES = {
     ("region_growth", "mode"): ("local", "geodesic"),
     ("mcm", "sam_model_type"): ("vit_h", "vit_l", "vit_b"),
     ("mcm", "observability"): ("contribution", "front_depth"),
+    ("mcm", "proposal_score_mode"): ("rendered", "direct_and_rendered"),
+    ("mcm", "association_mode"): ("baseline", "relation_evidence"),
+    ("semantic_field", "fusion_mode"): ("equal", "reliability"),
     ("instances", "method"): ("connected_components", "hdbscan_spatial", "hdbscan_joint",
                               "boundary_aware_fragments", "ncut", "seeded_microcluster", "hybrid_legacy",
                               "signed_fragment_merge"),
@@ -155,6 +158,12 @@ DEFAULTS = {
         "min_samples": 2,             # evidential samples for a view to count
         "min_pixel_separation": 2.0,  # endpoints closer than this (px) are unresolvable in that view
         "visual_space": "global",     # visual field for the v cue: global (scale 1)
+        # DINO edge cue v of object-extract (opt-in; the stored build-graph cue is the default [1] / full): the
+        # reliability-weighted mean of (1 - cos) over the listed scales valid at both endpoints, from the full
+        # lifted field ("full") or a compressed one ("pca<d>", exact decoded cosine). Cached under
+        # <out>/graph/feature_cues/<digest> with source hashes; topology and view evidence are never rebuilt.
+        "visual_feature_scales": [1],
+        "visual_feature_variant": "full",
     },
     "pairs": {                        # M3: pair mining (reasoning.pair_mining)
         "positive_quantile": 0.25,
@@ -355,8 +364,15 @@ DEFAULTS = {
             "target_fruit": ["{fruit}", "{fruit} fruit", "{fruit} growing on a tree"],
             "leaf": ["plant leaf", "green tree foliage", "leaf surface"],
             "wood": ["tree trunk", "woody branch", "bark", "twig"],
-            "background": ["background", "wall", "floor", "soil", "plant pot", "support structure"],
+            "background": ["background", "wall", "soil", "plant pot", "support structure"],
+            # background sub-classes (used when listed in background_subclasses): scored as classes of their
+            # own, then folded into background (reasoning.semantic_classes); each covers the real (orchard)
+            # and the lab version of the surface: ground / grass outdoors, floor in the lab; sky outdoors,
+            # roof (ceiling) in the lab
+            "ground_floor": ["floor", "ground", "grass"],
+            "sky_roof": ["sky", "roof"],
         },
+        "background_subclasses": ["ground_floor", "sky_roof"],   # [] = four prompt families only
         "temperature": 0.0,           # class softmax tau; 0 = dino.txt's trained logit scale
         "text_pooling": "logmeanexp",  # per-class pooling of prompt cosines: logmeanexp | mean | max
         "pooling_temperature": 0.0,   # log-mean-exp tau_p; 0 = the class temperature
@@ -406,6 +422,23 @@ DEFAULTS = {
         # features.scales). 1 = the global 16 px tokens; s > 1 = the tiled ".local<s>" field (16/s px tokens,
         # same frozen token space, so the same text vectors apply). Zero-shot only (a reference needs 1).
         "feature_scale": 1,
+        # Multi-scale fusion (reasoning.multiscale_semantics; opt-in, zero-shot only). [] = the single-scale path of
+        # feature_scale (bit-identical). Otherwise every listed scale is scored with the same text scorer and the
+        # class-centred log-probabilities are pooled with per-Gaussian reliability weights (convex log pool, not
+        # independent Bayesian evidence); feature_scale must be one of them (its space id is the artifact's
+        # space_id, used downstream for region descriptors / growth prototypes).
+        "feature_scales": [],
+        "fusion_mode": "reliability",     # equal (weight 1 per valid scale) | reliability (bounded weights below)
+        "view_evidence_fusion": False,    # add the pooled per-view observation scores as one more (shared) witness
+        "view_evidence_scale": 1,         # extraction scale of those per-view observations (must be in features.scales)
+        "lambda_view": 1.0,               # weight multiplier of the per-view witness
+        "reliability": {                  # initial, documented values (not calibrated)
+            "support_half": 1.0,          # lift support s -> s / (s + support_half)
+            "views_half": 2.0,            # supporting views n -> n / (n + views_half)
+            "dispersion_weight": 1.0,     # x (1 - dispersion_weight * clip(lift dispersion, 0, 1))
+            "view_mass_half": 1.0,        # per-view observation mass W -> W / (W + view_mass_half)
+        },
+        "min_effective_views": 0,         # fused status "low view support" below this effective view count (0 = off)
         "colors": {"background": [150, 150, 150], "target_fruit": [255, 170, 0], "leaf": [40, 170, 60],
                    "wood": [130, 82, 45], "unknown": [230, 0, 230]},
     },
@@ -466,7 +499,41 @@ DEFAULTS = {
         "shape_refinement": False,    # RG5c: not implemented in this version (true is refused)
         "discover_seedless": False,   # RG6 candidate discovery (reported, never counted)
         "promote_seedless": False,    # not implemented in this version (true is refused)
-        "export_debug": True,         # growth/graph_edges.npz and growth PLYs
+        "export_debug": True,         # growth/graph_edges.npz and growth PLYs (written only with --debug)
+        # --- opt-in variants (multi-scale / instance-affinity spec) ---
+        "instance_affinity_enabled": False,  # L += lambda_inst r_inst (-log a_inst) from the parent's
+                                             # mcm/instance_affinity.npz (mcm.instance_affinity); hard instance
+                                             # boundaries are vetoes; lambda_inst 0 reproduces the baseline
+        "lambda_inst": 1.0,
+        "reconcile_cores": False,     # merge adjacent parent cores with positive instance evidence (derived seeds)
+        "reconcile_min_edges": 3,     # stored graph edges between the two cores
+        "reconcile_min_affinity": 0.6,  # pooled a_inst over those edges
+        "reconcile_max_hard_fraction": 0.2,  # share of those edges with a hard boundary status
+        "reconcile_require_shape": True,  # the union must admit an identifiable shape fit (fruit_objects.fit_shape)
+        "grow_supported_unknown": False,  # one-hop recovery of supported UNKNOWN Gaussians next to grown objects
+        "unknown_min_views": 2,
+        "unknown_target_margin": 0.05,    # max_c P - P(target) at most this (target top or near-top)
+        "unknown_max_hops": 1,            # recovery rounds (each only from known members of the previous rounds)
+    },
+    # Visual debugger (command debug-field, fruit3dgspp.debug_field). Never part of an artifact id.
+    "debug": {
+        "view_count": 3,              # evenly spaced feature views (sorted names); `--debug-views all` / names
+        "heldout_views": 0,           # + evenly spaced held-out views (not trained on)
+        "problem_views": 0,           # + feature views with the largest direct-vs-rendered class disagreement
+                                      #   (zero-shot semantic field; scanned over every feature view)
+        "scales": [],                 # feature scales to show; [] = semantic field scales or features.scales
+        "variants": [],               # lifted variants ("full", "pca<d>"); [] = full + every stored pca variant
+        "pca_samples": 200000,        # tokens sampled (seeded) to fit the shared 3-component colour basis
+        "crop_count": 3,              # close-ups per view: lowest rendered-vs-2D cosine tokens (fruit first)
+        "min_known": 0.05,            # rendered coverage below which a pixel is "no observed valid mass"
+        "feature_renders": True,
+        "semantic_renders": True,
+        "association_renders": True,
+        "instance_renders": True,
+        "gaussian_ply": True,         # gaussians_debug.ply: checkpoint 3DGS records + one column per debug layer
+        "native_gaussian_subsets": False,  # also fruit / leaf / wood / foreground 3DGS subsets (storage)
+        "palette": {"target_fruit": [255, 200, 0], "leaf": [0, 180, 70], "wood": [145, 85, 40],
+                    "background": [70, 85, 105], "unknown": [255, 0, 200], "no_mass": [0, 0, 0]},
     },
     "objects": {                      # Phase V (reasoning.fruit_objects)
         "fragment_scale": 0.5,
@@ -495,7 +562,7 @@ DEFAULTS = {
         "free_space_samples": 400,    # inferred-surface samples checked against the rendered map
         "free_space_tol_rel": 0.05,   # depth tolerance relative to the fitted mean axis
         "max_free_space_violation": 0.2,
-        "export_views": 4,            # supporting 2D overlays (0 = none)
+        "export_views": 3,            # supporting 2D overlays, written only with --debug (0 = none)
     },
     # Opt-in MCM integration (features.mcm_regions, reasoning.mcm_instances): class-agnostic SAM proposals,
     # MCM local merging, exact alpha-weighted proposal signatures, constrained cross-view association and
@@ -558,7 +625,29 @@ DEFAULTS = {
         "min_vote_margin": 0.15,
         "min_vote_informative": 0.5,  # informative / (informative + unknown) vote mass needed to decide
         "refine_ambiguous": False,    # also accept supported, not confidently non-fruit, unknown-class Gaussians
-        "export_views": 4,            # diagnostic panels under objects/<id>/mcm/views (0 = none)
+        "export_views": 3,            # diagnostic panels under objects/<id>/mcm/views, only with --debug
+        # --- opt-in variants (Fruit3DGSpp_CODEX_Multiscale_Semantics_Instance_Affinity_Visual_Debug.md) ---
+        # region class evidence: "rendered" (3D field only, baseline) or "direct_and_rendered" (+ the same text
+        # scorer on the view's own DINO tokens pooled in the region, confidence-weighted log pool; zero-shot only)
+        "proposal_score_mode": "rendered",
+        "direct_token_half": 4.0,     # effective pure tokens n -> n / (n + direct_token_half) (direct confidence)
+        "roi_feature_refinement": False,  # high-res ROI re-encoding: NOT implemented (needs the DINO env); refused
+        # association: "baseline" (every co-observed disjoint pair is a cannot-link) or "relation_evidence"
+        # (cannot-links split into DIFFERENT_HARD / DIFFERENT_SOFT / unknown by support and 3D boundary evidence;
+        # only hard ones constrain unions and composites)
+        "association_mode": "baseline",
+        "hard_min_common_fraction": 0.5,  # both surfaces this observable in both views for a hard negative
+        "hard_min_shared_gaussians": 16,  # co-observed participation on each side for a hard negative
+        "hard_boundary_fraction": 0.5,    # share of direct 3D edges between the supports with a boundary cue
+        "hard_adjacency_hops": 2,         # supports connected within this many graph hops count as adjacent
+        "visibility_aware_voting": False,  # non-fruit votes of weakly contributing observations count as unknown
+        "vote_min_omega": 0.25,           # omega = z_v / max z below this: weak observation
+        "instance_affinity": False,       # export per-edge co-membership evidence (mcm/instance_affinity.npz)
+        "instance_alpha": 1.0,            # a_inst = (S+ + alpha) / (S+ + S- + 2 alpha)
+        "instance_reliability_half": 1.0,  # r_inst = (S / (S + half)) (n / (n + 2)) over evidential views n
+        "instance_hard_min_views": 2,     # hard instance boundary: >= views with verified-different evidence
+        "instance_hard_min_mass": 1.0,    # ... S- at least this
+        "instance_hard_max_affinity": 0.2,  # ... and a_inst at most this
     },
     "execution": {
         "seed": 42,
@@ -566,6 +655,10 @@ DEFAULTS = {
         "fail_on_camera_change": True,
         "fail_on_geometry_change": True,
         "require_no_mask_access": True,
+        # visual debug outputs of the stages (run_fruit3dgspp.py --debug): mcm/views panels, objects views/*.png,
+        # graph/roi_edges.ply, growth debug PLYs / edge arrays, the one-shot reference token panel. Off: none
+        # are written. Never part of an artifact id (outputs only).
+        "debug": False,
     },
 }
 
@@ -657,11 +750,13 @@ def validate(cfg):
         raise ValueError("visual_prompt: min_purity in (0, 1], prototype counts and kmeans_iters >= 1, "
                          "ignore_values integers")
     sf = cfg["semantic_field"]
-    if set(sf["prompts"]) != {"background", "target_fruit", "leaf", "wood"} or any(
+    if not {"background", "target_fruit", "leaf", "wood"} <= set(sf["prompts"]) or any(
             not isinstance(v, list) or not v or not all(isinstance(t, str) and t.strip() for t in v)
             for v in sf["prompts"].values()):
-        raise ValueError("semantic_field.prompts must give non-empty prompt lists for exactly background, "
-                         "target_fruit, leaf, wood")
+        raise ValueError("semantic_field.prompts must give non-empty prompt lists for background, target_fruit, "
+                         "leaf, wood (plus optional background sub-class families)")
+    from fruit3dgspp.reasoning.semantic_classes import active_families
+    active_families(sf)               # background_subclasses name distinct extra families of semantic_field.prompts
     ref = sf["reference"]
     from fruit3dgspp.features.reference_labels import label_sets_from_map
     _, sets, names = label_sets_from_map(ref["class_map"])        # always validated, used or not
@@ -683,6 +778,16 @@ def validate(cfg):
                          "global (scale 1) tokens")
     if sf["temperature"] < 0 or sf["pooling_temperature"] < 0 or sf["prototypes"]["temperature"] <= 0:
         raise ValueError("semantic_field temperatures must be >= 0 (prototype temperature > 0)")
+    _validate_fusion(cfg)
+    g = cfg["graph"]
+    gsc = g["visual_feature_scales"]
+    if not gsc or len(set(gsc)) != len(gsc) or any(s not in cfg["features"]["scales"] for s in gsc):
+        raise ValueError("graph.visual_feature_scales {} must be distinct members of features.scales {}".format(
+            gsc, cfg["features"]["scales"]))
+    if not (g["visual_feature_variant"] == "full" or _is_pca_variant(g["visual_feature_variant"])):
+        raise ValueError("graph.visual_feature_variant must be full or pca<d>, got {!r}".format(
+            g["visual_feature_variant"]))
+    _validate_debug(cfg["debug"])
     if set(cfg["object_graph"]["affinity_weights"]) - {"m", "v", "rgb", "plane", "k"}:
         raise ValueError("object_graph.affinity_weights keys must be among m, v, rgb, plane, k")
     _validate_mcm(cfg["mcm"])
@@ -690,6 +795,123 @@ def validate(cfg):
     if cfg["features"]["compression"] == "pca" and cfg["features"]["compression_dim"] < 1:
         raise ValueError("features.compression_dim must be >= 1 for PCA")
     return cfg
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_pca_variant(v):
+    """True for a compressed-field variant name pca<d> (d >= 1)."""
+    return isinstance(v, str) and v.startswith("pca") and v[3:].isdigit() and int(v[3:]) >= 1
+
+
+def _validate_fusion(cfg):
+    """Multi-scale / per-view fusion keys of semantic_field (opt-in; zero-shot only)."""
+    sf = cfg["semantic_field"]
+    scales = cfg["features"]["scales"]
+    fs = sf["feature_scales"]
+    if fs and (len(set(fs)) != len(fs) or any(not _is_int(s) or s not in scales for s in fs)):
+        raise ValueError("semantic_field.feature_scales {} must be distinct members of features.scales {}".format(
+            fs, scales))
+    if fs and sf["feature_scale"] not in fs:
+        raise ValueError("semantic_field.feature_scale {} must be one of feature_scales {} (it names the artifact's "
+                         "primary space)".format(sf["feature_scale"], fs))
+    fused = bool(fs) or sf["view_evidence_fusion"]
+    if fused and sf["reference"]["mode"] != "none":
+        raise ValueError("multi-scale / per-view fusion is zero-shot only: a reference is scored on the global "
+                         "tokens (tiled reference preprocessing is not implemented)")
+    if sf["view_evidence_scale"] not in scales:
+        raise ValueError("semantic_field.view_evidence_scale must be one of features.scales")
+    rel = sf["reliability"]
+    if set(rel) != {"support_half", "views_half", "dispersion_weight", "view_mass_half"} or any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) for v in rel.values()):
+        raise ValueError("semantic_field.reliability needs numeric support_half, views_half, dispersion_weight, "
+                         "view_mass_half")
+    if rel["support_half"] <= 0 or rel["views_half"] <= 0 or rel["view_mass_half"] <= 0 or \
+            not 0.0 <= rel["dispersion_weight"] <= 1.0 or sf["lambda_view"] < 0 or sf["min_effective_views"] < 0:
+        raise ValueError("semantic_field.reliability halves must be > 0, dispersion_weight in [0, 1], lambda_view "
+                         "and min_effective_views >= 0")
+
+
+def _validate_debug(dc):
+    """Ranges of the debug section (never part of an artifact id)."""
+    bad = [k for k in ("view_count", "heldout_views", "problem_views", "crop_count")
+           if not _is_int(dc[k]) or dc[k] < 0]
+    if not _is_int(dc["pca_samples"]) or dc["pca_samples"] < 16:
+        bad.append("pca_samples (>= 16)")
+    if not 0.0 < dc["min_known"] < 1.0:
+        bad.append("min_known")
+    if any(not _is_int(s) or s < 1 for s in dc["scales"]):
+        bad.append("scales")
+    if any(not (v == "full" or _is_pca_variant(v)) for v in dc["variants"]):
+        bad.append("variants (full | pca<d>)")
+    need = {"target_fruit", "leaf", "wood", "background", "unknown", "no_mass"}
+    if set(dc["palette"]) != need or any(not isinstance(c, list) or len(c) != 3 for c in dc["palette"].values()):
+        bad.append("palette ({})".format(", ".join(sorted(need))))
+    if bad:
+        raise ValueError("debug settings out of range: {}".format(", ".join(bad)))
+
+
+# Keys added after artifacts already existed, with the value that reproduces the earlier behaviour. A key at this
+# value is left out of artifact digests (identity_section), so every id made before the key existed still holds;
+# any other value enters the digest.
+INTRODUCED_DEFAULTS = {
+    "semantic_field": {"feature_scale": 1, "feature_scales": [], "fusion_mode": "reliability",
+                       "view_evidence_fusion": False, "view_evidence_scale": 1, "lambda_view": 1.0,
+                       "reliability": {"support_half": 1.0, "views_half": 2.0, "dispersion_weight": 1.0,
+                                       "view_mass_half": 1.0},
+                       "min_effective_views": 0},
+    "graph": {"visual_feature_scales": [1], "visual_feature_variant": "full"},
+    "mcm": {"proposal_score_mode": "rendered", "direct_token_half": 4.0, "roi_feature_refinement": False,
+            "association_mode": "baseline", "hard_min_common_fraction": 0.5, "hard_min_shared_gaussians": 16,
+            "hard_boundary_fraction": 0.5, "hard_adjacency_hops": 2, "visibility_aware_voting": False,
+            "vote_min_omega": 0.25, "instance_affinity": False, "instance_alpha": 1.0,
+            "instance_reliability_half": 1.0, "instance_hard_min_views": 2, "instance_hard_min_mass": 1.0,
+            "instance_hard_max_affinity": 0.2},
+    "region_growth": {"instance_affinity_enabled": False, "lambda_inst": 1.0, "reconcile_cores": False,
+                      "reconcile_min_edges": 3, "reconcile_min_affinity": 0.6, "reconcile_max_hard_fraction": 0.2,
+                      "reconcile_require_shape": True, "grow_supported_unknown": False, "unknown_min_views": 2,
+                      "unknown_target_margin": 0.05, "unknown_max_hops": 1},
+}
+
+
+# Output-only keys (what is written, never what is computed): hashed at these fixed values whatever their setting,
+# so changing how many debug views are exported never renames an artifact (the values are the ones every existing
+# artifact id was computed with).
+PRESENTATION_KEYS = {"mcm": {"export_views": 4}, "objects": {"export_views": 4},
+                     "region_growth": {"export_debug": True}}
+
+
+def debug_enabled(cfg):
+    """True when the stages write their visual debug outputs (execution.debug, set by --debug)."""
+    return bool(cfg["execution"].get("debug", False))
+
+
+def debug_count(cfg, n):
+    """Number of debug views / panels to export: the configured `n` with --debug, 0 without."""
+    return int(n) if debug_enabled(cfg) else 0
+
+
+def identity_section(cfg, section, values=None):
+    """Copy of a config section for an artifact digest, without introduced keys at their earlier-behaviour value.
+
+    Args:
+        cfg: full configuration; section: top-level name; values: the section dict to use instead of cfg[section]
+            (e.g. a modified copy).
+    Returns:
+        dict: the section minus every INTRODUCED_DEFAULTS key whose value equals its introduction default, so a
+        configuration that leaves the new options alone digests exactly as before they existed; output-only
+        PRESENTATION_KEYS are set to their fixed digest value.
+    """
+    sec = copy.deepcopy(values if values is not None else cfg[section])
+    for k, v in PRESENTATION_KEYS.get(section, {}).items():
+        if k in sec:
+            sec[k] = v
+    for k, v in INTRODUCED_DEFAULTS.get(section, {}).items():
+        if k in sec and sec[k] == v:
+            del sec[k]
+    return sec
 
 
 def _validate_region_growth(rg):
@@ -705,6 +927,12 @@ def _validate_region_growth(rg):
         bad.append("max_rounds")
     if not is_int(rg["prototype_count"]) or not 0 <= rg["prototype_count"] <= 4:
         bad.append("prototype_count (0..4)")
+    bad += [k for k in ("reconcile_min_affinity", "reconcile_max_hard_fraction", "unknown_target_margin")
+            if not 0.0 <= rg[k] <= 1.0]
+    if not rg["lambda_inst"] >= 0:
+        bad.append("lambda_inst")
+    bad += [k for k, lo in (("reconcile_min_edges", 1), ("unknown_min_views", 0), ("unknown_max_hops", 1))
+            if not is_int(rg[k]) or rg[k] < lo]
     if bad:
         raise ValueError("region_growth settings out of range: {}".format(", ".join(bad)))
     for k in ("shape_refinement", "promote_seedless"):
@@ -740,8 +968,18 @@ def _validate_mcm(mc):
                                    "depth_gradient_sigma") if mg[k] < 0]
     if not -1.0 <= mg["feature_sim_threshold"] <= 1.0:
         bad.append("merge.feature_sim_threshold")
+    bad += [k for k in ("hard_min_common_fraction", "hard_boundary_fraction", "vote_min_omega",
+                        "instance_hard_max_affinity") if not 0.0 <= mc[k] <= 1.0]
+    bad += [k for k in ("direct_token_half", "instance_alpha", "instance_reliability_half") if not mc[k] > 0]
+    if not mc["instance_hard_min_mass"] >= 0:
+        bad.append("instance_hard_min_mass")
+    bad += [k for k, lo in (("hard_min_shared_gaussians", 1), ("hard_adjacency_hops", 1),
+                            ("instance_hard_min_views", 1)) if not is_int(mc[k]) or mc[k] < lo]
     if bad:
         raise ValueError("mcm settings out of range: {}".format(", ".join(bad)))
+    if mc["roi_feature_refinement"]:
+        raise ValueError("mcm.roi_feature_refinement is not implemented in this version (it needs the DINOv3 "
+                         "encoder inside the rasterizer environment)")
 
 
 def parse_override(text):

@@ -32,14 +32,17 @@ object-extract -> <out>/objects/<object_id>/
     object_labels.npz  per-Gaussian arrays of the same (+ fragment ids of the joint backend) and the
         boundary status / affinity of every edge, in the edge order of <out>/graph/surface_graph.npz
         (the edge list itself is not duplicated)
-    graph/roi_edges.ply  ROI boundary graph (edge status, affinity) for inspection
+    graph/roi_edges.ply  ROI boundary graph (edge status, affinity) for inspection (--debug only)
     hypotheses.json    every initial (candidate) and final hypothesis, fragment assignment and the
         energy trace (backend joint)
-    views/*.png        supporting 2D overlays (diagnostics only)
+    views/*.png        supporting 2D overlays (--debug only: objects.export_views views)
     mcm/               backend mcm only (reasoning.mcm_instances, additive): regions_global.json (per-view
         regions, merges, clusters, decisions), association_edges.npz (every evaluated cross-view pair with
         its cues and status), votes.npz (per-Gaussian vote statistics, original vs final class, origin),
-        views/*.png (RGB | SAM proposals | regions | 4-class render | region classes | global objects).
+        views/*.png (--debug only, mcm.export_views views: RGB | SAM proposals | regions | 4-class render |
+        region classes | global objects). The per-view stage is checkpointed under
+        <out>/objects/.<object_id>.views (reasoning.mcm_instances.view_checkpoint_dir): a rerun with the same
+        inputs resumes after the last finished view; the folder is removed when the extraction succeeds.
         Proposals are read from <out>/regions/<mcm.region_id> (propose-regions) with hash checks and are
         logged as generated artifacts (generated_region_files_opened), never as masks.
 evaluate-3d -> <out>/objects/<object_id>/metrics_3d.json
@@ -206,8 +209,11 @@ def _prototypes(tok, soft, sets, tvalid, train_tok, pc, seed):
 
 # ------------------------------------------------------------------ semantic-fit
 
-def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
-    """Four-class semantic field (zero-shot or one-shot reference) -> <out>/semantics/<id>; see module docstring."""
+def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None, resume=False):
+    """Four-class semantic field (zero-shot or one-shot reference) -> <out>/semantics/<id>; see module docstring.
+
+    resume: a finished field with the same input digest is reused as it is (nothing recomputed or rewritten).
+    """
     from fruit3dgspp import pipeline as P
     from fruit3dgspp.contracts import BlockedError
     from fruit3dgspp.features.encoders import VISUAL_SPACE_ID, language_space_id, space_scale
@@ -216,7 +222,7 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
     from fruit3dgspp.provenance import reconstruction_views, view_roles
     sf = cfg["semantic_field"]
     ref = sf["reference"]
-    families = SC.fill_prompts(sf["prompts"], sf["fruit_type"])
+    families = SC.fill_prompts(SC.active_families(sf), sf["fruit_type"])
     prompts = SC.all_prompts(families)
     # the scored field may be a finer (tiled, ".local<s>") sampling of the same frozen token space; the text
     # vectors are scale-free, so they are always read from the base (global) space id
@@ -237,7 +243,7 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
         tau, tau_src = resolve_tau(sf["temperature"], tmeta.get("logit_scale_exp"))
         sel = [text.labels.index(p) for p in prompts]
         T = np.asarray(text.vectors, np.float32)[sel]
-        fam = SC.family_index(sf["prompts"], sf["fruit_type"], prompts)   # species-grouped target
+        fam = SC.family_index(SC.active_families(sf), sf["fruit_type"], prompts)   # species-grouped target
         refd = read_reference(cfg) if ref["mode"] != "none" else None     # declared exception, before the audit
         with P._audit(cfg) as hits:
             scene, gaussians, cams, g_hash, c_hash = P._load_geometry(dataset, geometry, cfg, entry=entry)
@@ -247,8 +253,10 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
                 if ref["image_name"] and ref["mode"] == "registered_view" and ref["image_name"] != refd["record"]["camera"]:
                     raise ValueError("reference.image_name {} but the image bytes are those of {}".format(
                         ref["image_name"], refd["record"]["camera"]))
-            # feature_scale 1 (the default) is left out of the digest, so ids made before the key existed hold
-            sf_id = {k: v for k, v in sf.items() if not (k == "feature_scale" and v == 1)}
+            # keys introduced later (feature_scale, fusion options) at their earlier-behaviour value are left out of
+            # the digest, so ids made before the keys existed hold (config.identity_section)
+            from fruit3dgspp.config import identity_section
+            sf_id = identity_section(cfg, "semantic_field")
             payload = {"version": SEMANTIC_VERSION, "semantic_field": sf_id, "features": cfg["features"],
                        "lifting": cfg["lifting"], "views": cfg["views"], "geometry_hash": g_hash,
                        "camera_hash": c_hash, "text_labels": prompts, "seed": cfg["execution"]["seed"],
@@ -261,6 +269,10 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
             sdir = semantic_dir(out, sid)
             _claim_id(os.path.join(sdir, "semantic.json"), digest, "semantic field")
             entry["semantic_id"] = sid
+            if resume and os.path.isfile(os.path.join(sdir, "semantic.json")):     # same digest (claim checked)
+                log("[semantic-fit] {}: finished with the same inputs, reused (--resume)".format(sid))
+                entry.update(status="DONE", reused=True, output_dir=os.path.abspath(sdir))
+                return entry
             fv = load_field_view(out, space, g_hash, c_hash, cfg, mmap=True)
             check_same_space(space_scale(fv.space_id)[0], text.space_id)
             N = len(fv.valid)
@@ -270,6 +282,11 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
             cos_t = fv.text_cos(T, chunk=32768, desc="[semantic-fit] text scores")
             scorer = Scorer(T, fam, tau, sf)
             S_text, P_text = scorer.text(cos_t)
+            # which background family (background or a sub-class: ground / floor, sky / roof) wins on the
+            # Gaussians where background is the text argmax family (diagnostic; the field stays four-class)
+            bg_sub = SC.background_subclass_winners(cos_t, fam, tau, sf["text_pooling"], sf["pooling_temperature"])
+            if bg_sub:
+                log("[semantic-fit] background families winning the text argmax (Gaussians): {}".format(bg_sub))
             S_proto, P_prior = None, P_text
             head_rec, proto_cov, ref_mass, direct = None, None, np.zeros(N), np.zeros(N, bool)
             if refd is not None:
@@ -302,7 +319,9 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
                     head_rec, ref_mass, direct = _train_head(scorer, tok, soft, tok_ok, val_tok, M, refd, fv, P_prior,
                                                              cams, held, gaussians, cfg, log)
                 refd["record"]["token_fit"] = _token_fit(scorer, tok, soft, tok_ok, val_tok, sets)
-                _reference_panel(sdir, ref["image_path"], fmap, scorer, tok, tvalid, labels, sf)
+                from fruit3dgspp.config import debug_enabled
+                if debug_enabled(cfg):                # visual debug only (--debug)
+                    _reference_panel(sdir, ref["image_path"], fmap, scorer, tok, tvalid, labels, sf)
             P_final = P_prior
             if scorer.W is not None:
                 P_final = np.full(P_prior.shape, np.nan)
@@ -311,7 +330,17 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
                 for s in progress(range(0, idx.size, 100000), "[semantic-fit] head on Gaussians", unit="chunk"):
                     r = idx[s:s + 100000]
                     P_final[r] = scorer.final(fv.rows(r), P_prior[r])
-            cls, status, margin = SC.class_status(P_final, fv.valid, fv.n_views, sf["min_views"], sf["min_margin"])
+            valid_out, nv_out, fusion_rec, fusion_arrays = fv.valid, fv.n_views, None, {}
+            if sf["feature_scales"] or sf["view_evidence_fusion"]:
+                from fruit3dgspp.reasoning import multiscale_semantics as MS
+                P_final, valid_out, nv_out, n_eff, fusion_arrays, fusion_rec = _multiscale_fusion(
+                    out, cfg, scorer, fv, P_final, g_hash, c_hash, cams, gaussians, log)
+                cls, status, margin = MS.fused_status(P_final, valid_out, nv_out, sf["min_views"], sf["min_margin"],
+                                                      n_eff, sf["min_effective_views"])
+                fusion_rec["class_changes_primary_to_fused"] = MS.change_matrix(
+                    fusion_arrays["class_s{}".format(sf["feature_scale"])], cls).tolist()
+            else:
+                cls, status, margin = SC.class_status(P_final, fv.valid, fv.n_views, sf["min_views"], sf["min_margin"])
             log("[semantic-fit] classes {} | unknown (-1) {}".format(
                 {n: int((cls == k).sum()) for k, n in enumerate(SC.CLASS_NAMES)}, int((cls < 0).sum())))
             votes = _view_votes(out, space, g_hash, c_hash, cams, gaussians, cfg, scorer, cls, log) \
@@ -330,15 +359,18 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
                   "p_prior": P_prior.astype(np.float32), "p_final": P_final.astype(np.float32),
                   "s_text": S_text.astype(np.float32),
                   "s_proto": (S_proto if S_proto is not None else np.full((N, 4), np.nan)).astype(np.float32),
-                  "class": cls, "status": status, "margin": margin.astype(np.float32), "valid": fv.valid,
-                  "support": np.asarray(fv.support, np.float32), "n_views": np.asarray(fv.n_views, np.int32),
+                  "class": cls, "status": status, "margin": margin.astype(np.float32),
+                  "valid": np.asarray(valid_out, bool),
+                  "support": np.asarray(fv.support, np.float32), "n_views": np.asarray(nv_out, np.int32),
                   "dispersion": np.asarray(fv.dispersion, np.float32) if fv.dispersion is not None
                   else np.full(N, np.nan, np.float32),
                   "reference_visible_mass": ref_mass.astype(np.float32), "directly_supervised": direct}
         if votes is not None:
             arrays.update({"vote_" + k: v for k, v in votes.items()})
+        arrays.update(fusion_arrays)                 # additive per-scale / per-view arrays (fusion only)
         np.savez(os.path.join(sdir, "semantic_field.npz"), class_names=np.array(SC.CLASS_NAMES), **arrays)
         hist = {"classes": {n: int((cls == k).sum()) for k, n in enumerate(SC.CLASS_NAMES)},
+                "background_family_text_winners": bg_sub,
                 "unknown": int((cls < 0).sum()),
                 "status": {SC.STATUS_NAMES[k]: int((status == k).sum()) for k in SC.STATUS_NAMES}}
         _semantic_ply(os.path.join(sdir, "3d", "semantic_classes.ply"), gaussians, cls, P_final, status, sf)
@@ -350,8 +382,11 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None):
                "mode": "zero-shot" if refd is None else ref["mode"], "arm": _arm_name(sf, refd),
                "fruit_type": sf["fruit_type"], "fruit_species": SC.fruit_species(sf["fruit_type"]),
                "class_names": list(SC.CLASS_NAMES),
+               "background_subclasses": [k for k in families if k not in SC.CLASS_NAMES],
                "prompts": families, "tau": tau, "tau_source": tau_src, "text_pooling": sf["text_pooling"],
-               "space_id": space, "geometry_hash": g_hash, "camera_hash": c_hash, "encoders": enc_ids,
+               "pooling_temperature": sf["pooling_temperature"],
+               "space_id": space, "space_ids": fusion_rec["space_ids"] if fusion_rec else [space],
+               "fusion": fusion_rec, "geometry_hash": g_hash, "camera_hash": c_hash, "encoders": enc_ids,
                "reference": None if refd is None else refd["record"], "prototype_coverage": proto_cov,
                "head": head_rec, "histogram": hist, "view_roles": roles, "reconstruction_training_views": train_rec,
                "view_split": vinfo, "note": "probabilities are relative softmax scores, not calibrated"}
@@ -486,6 +521,132 @@ def _view_votes(out, space, g_hash, c_hash, cams, gaussians, cfg, scorer, cls, l
             "prob_var": r["prob_var"].astype(np.float32)}
 
 
+def _multiscale_fusion(out, cfg, scorer, fv_primary, P_primary, g_hash, c_hash, cams, gaussians, log):
+    """Opt-in M1 fusion (reasoning.multiscale_semantics): every listed scale scored with the same text scorer,
+    optionally the pooled per-view observation scores, then a reliability-weighted convex log pool.
+
+    Args:
+        scorer: the zero-shot Scorer of the primary space (its text vectors apply to every scale: one frozen token
+            space); fv_primary / P_primary: field and probabilities of semantic_field.feature_scale (reused, not
+            rescored).
+    Returns:
+        (P_fused [N, 4], valid [N] (any source with evidence), n_views [N] (max over the valid scales), n_eff [N] or
+         None, arrays {name: [N, ...]} for semantic_field.npz, record for semantic.json).
+    """
+    from fruit3dgspp.features.encoders import language_space_id, space_scale
+    from fruit3dgspp.features.field_access import load_field_view
+    from fruit3dgspp.reasoning import multiscale_semantics as MS
+    sf = cfg["semantic_field"]
+    rel, mode = sf["reliability"], sf["fusion_mode"]
+    patch = cfg["features"]["language_patch_source"]
+    scales = list(sf["feature_scales"] or [sf["feature_scale"]])
+    N = len(fv_primary.valid)
+    logits, weights, names, arrays, space_ids = [], [], [], {}, []
+    nv = np.zeros(N, np.int64)
+    valid_any = np.zeros(N, bool)
+    rec = {"mode": mode, "scales": scales, "reliability": rel, "lambda_view": sf["lambda_view"],
+           "view_evidence": bool(sf["view_evidence_fusion"]), "per_scale": {},
+           "rule": "convex log pool of class-centred log-probabilities (reasoning.multiscale_semantics); "
+                   "sources share evidence, so they are pooled, not multiplied; uncalibrated relative scores"}
+    for s in scales:
+        space_s = language_space_id(patch, s)
+        if s == sf["feature_scale"]:
+            fv, P = fv_primary, P_primary
+        else:
+            fv = load_field_view(out, space_s, g_hash, c_hash, cfg, mmap=True)
+            if space_scale(fv.space_id)[0] != space_scale(fv_primary.space_id)[0]:
+                raise ValueError("scale {} field {} is not a sampling of the primary space".format(s, fv.space_id))
+            P = scorer.text(fv.text_cos(scorer.T, chunk=32768, desc="[semantic-fit] text scores scale {}".format(s)))[1]
+        r = MS.lift_reliability(fv.valid, fv.support, fv.n_views, fv.dispersion, rel, mode)
+        c_s, st_s, m_s = SC.class_status(P, fv.valid, fv.n_views, sf["min_views"], sf["min_margin"])
+        arrays.update({"p_s{}".format(s): P.astype(np.float32), "class_s{}".format(s): c_s,
+                       "status_s{}".format(s): st_s, "margin_s{}".format(s): m_s.astype(np.float32),
+                       "reliability_s{}".format(s): r.astype(np.float32),
+                       "valid_s{}".format(s): np.asarray(fv.valid, bool)})
+        logits.append(MS.centred_logprob(P))
+        weights.append(r)
+        names.append("scale{}".format(s))
+        space_ids.append(fv.space_id)
+        valid_any |= np.asarray(fv.valid, bool)
+        nv = np.maximum(nv, np.where(fv.valid, np.asarray(fv.n_views, np.int64), 0))
+        rec["per_scale"][str(s)] = {"space_id": fv.space_id, "valid": int(np.sum(fv.valid)),
+                                    "reliability_quantiles": MS.quantiles(r[fv.valid]),
+                                    "classes": {n: int((c_s == k).sum()) for k, n in enumerate(SC.CLASS_NAMES)},
+                                    "unknown": int((c_s < 0).sum())}
+        log("[semantic-fit] fusion source scale {} ({}): classes {}, unknown {}".format(
+            s, fv.space_id, rec["per_scale"][str(s)]["classes"], rec["per_scale"][str(s)]["unknown"]))
+    n_eff = None
+    if sf["view_evidence_fusion"]:
+        ev, vspace = _weighted_view_evidence(out, cfg, scorer, g_hash, c_hash, cams, gaussians, N, log)
+        rv = MS.view_reliability(ev, rel, mode)
+        # weighted mean of per-view log p, class-centred (rows without evidence stay NaN)
+        logits.append(ev["logp"] - ev["logp"].mean(axis=1, keepdims=True))
+        weights.append(float(sf["lambda_view"]) * rv)
+        names.append("per_view")
+        n_eff = ev["n_eff"]
+        valid_any |= ev["weight"] > 0
+        arrays.update({"view_prob": ev["prob"].astype(np.float32), "view_weight": ev["weight"].astype(np.float32),
+                       "view_n_eff": ev["n_eff"].astype(np.float32), "view_n_views": ev["n_views"].astype(np.int32),
+                       "view_disagreement": ev["disagreement"].astype(np.float32),
+                       "reliability_view": rv.astype(np.float32)})
+        rec["per_view"] = {"space_id": vspace, "gaussians_with_evidence": int((ev["weight"] > 0).sum()),
+                           "reliability_quantiles": MS.quantiles(rv[ev["weight"] > 0]),
+                           "n_eff_quantiles": MS.quantiles(ev["n_eff"][ev["weight"] > 0])}
+    P, total, share = MS.fuse(logits, weights)
+    arrays["fusion_weight_total"] = total.astype(np.float32)
+    arrays["fusion_share"] = share.astype(np.float32)          # [S, N] in source order (record "sources")
+    rec.update(sources=names, space_ids=space_ids, weight_total_quantiles=MS.quantiles(total[total > 0]),
+               mean_share_per_source={n: float(share[k][total > 0].mean()) if (total > 0).any() else None
+                                      for k, n in enumerate(names)},
+               fused_valid=int((total > 0).sum()))
+    return P, (total > 0) & valid_any, nv, n_eff, arrays, rec
+
+
+def _weighted_view_evidence(out, cfg, scorer, g_hash, c_hash, cams, gaussians, N, log):
+    """WeightedViewEvidence of the per-view observations at semantic_field.view_evidence_scale -> (result, space)."""
+    from fruit3dgspp.features.encoders import language_space_id
+    from fruit3dgspp.progress import memory_note
+    from fruit3dgspp.reasoning.multiscale_semantics import WeightedViewEvidence
+    from fruit3dgspp.semantic_debugger import consistency_views
+    sf = cfg["semantic_field"]
+    space = language_space_id(cfg["features"]["language_patch_source"], sf["view_evidence_scale"])
+    acc = WeightedViewEvidence(N)
+    gen = consistency_views(out, space, g_hash, c_hash, cams, gaussians, cfg,
+                            cfg["semantic_debugger"]["consistency_source"], log)
+    bar = progress(gen, "[semantic-fit] per-view evidence ({})".format(space), total=len(cams), unit="view")
+    for name, ids, mass, feats in bar:
+        ids, mass = np.asarray(ids), np.asarray(mass)
+        for s in range(0, len(ids), 200000):                 # bounded [chunk, D] scorer temporaries
+            Pf = scorer.all(np.asarray(feats[s:s + 200000], np.float32))[4]
+            acc.add(ids[s:s + 200000], Pf, mass[s:s + 200000])
+        bar.set_postfix_str("{} observations | {}".format(len(ids), memory_note()))
+        del feats
+    return acc.result(), space
+
+
+def scorer_from_record(out, cfg, srec):
+    """Zero-shot text Scorer of a finished semantic field, rebuilt from its record and the stored text vectors.
+
+    Refuses a field with a reference (its prototypes / head are not stored) and a configuration whose prompt
+    families no longer match the record (the scores would not be the field's).
+    """
+    from fruit3dgspp import pipeline as P
+    from fruit3dgspp.features.encoders import language_space_id
+    if srec.get("reference"):
+        raise ValueError("direct proposal scoring is zero-shot only: semantic field {} has a reference whose "
+                         "prototypes / head are not stored".format(srec.get("semantic_id")))
+    sf = cfg["semantic_field"]
+    families = SC.fill_prompts(SC.active_families(sf), srec["fruit_type"])
+    if families != srec["prompts"]:
+        raise ValueError("semantic_field.prompts differ from those of semantic field {}".format(srec["semantic_id"]))
+    prompts = SC.all_prompts(families)
+    text = P._load_text(out, language_space_id(cfg["features"]["language_patch_source"]), prompts, verbatim=True)
+    T = np.asarray(text.vectors, np.float32)[[text.labels.index(p) for p in prompts]]
+    fam = SC.family_index(SC.active_families(sf), srec["fruit_type"], prompts)
+    pool_t = srec.get("pooling_temperature", sf["pooling_temperature"])
+    return Scorer(T, fam, float(srec["tau"]), {"text_pooling": srec["text_pooling"], "pooling_temperature": pool_t})
+
+
 def _semantic_ply(path, gaussians, cls, P, status, sf):
     """Gaussian centres coloured by class (unknown colour for -1) with probabilities and status."""
     from plyfile import PlyData, PlyElement
@@ -533,8 +694,11 @@ def load_semantic(out, sid):
     return {k: z[k] for k in z.files}, rec
 
 
-def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=None):
-    """Boundary graph + segmentation backend + objects + exports -> <out>/objects/<id>; see module docstring."""
+def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=None, resume=False):
+    """Boundary graph + segmentation backend + objects + exports -> <out>/objects/<id>; see module docstring.
+
+    resume: a finished extraction with the same input digest is reused as it is (nothing recomputed).
+    """
     from fruit3dgspp import pipeline as P
     from fruit3dgspp.export import write_edge_ply, write_gaussian_subsets, write_object_plys
     from fruit3dgspp.features.encoders import VISUAL_SPACE_ID, space_scale
@@ -548,9 +712,10 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
     sem, srec = load_semantic(out, semantic_id)
     sc, ogc, oc = cfg["object_segmentation"], cfg["object_graph"], cfg["objects"]
     backend = sc["backend"]
+    from fruit3dgspp.config import debug_count, debug_enabled, identity_section
     payload = {"version": OBJECTS_VERSION, "semantic_id": semantic_id, "semantic_digest": srec["input_digest"],
-               "object_segmentation": sc, "object_graph": ogc, "objects": oc, "graph": cfg["graph"],
-               "seed": cfg["execution"]["seed"]}
+               "object_segmentation": sc, "object_graph": ogc, "objects": identity_section(cfg, "objects"),
+               "graph": identity_section(cfg, "graph"), "seed": cfg["execution"]["seed"]}
     if backend == "mcm":                     # mcm-only identity: earlier backends keep their artifact ids
         payload.update(_mcm_payload(out, cfg))
     if backend == "mcm_grow":                # mcm_grow-only identity: parent digest + consumed file hashes
@@ -560,6 +725,10 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
     odir = objects_dir(out, oid)
     _claim_id(os.path.join(odir, "objects.json"), digest, "object extraction")
     log = P.make_logger(out, "object_extract__" + oid)
+    if resume and os.path.isfile(os.path.join(odir, "objects.json")):          # same digest (claim checked)
+        log("[object-extract] {}: finished with the same inputs, reused (--resume)".format(oid))
+        return {"status": "DONE", "reused": True, "object_id": oid, "semantic_id": semantic_id, "backend": backend,
+                "output_dir": os.path.abspath(odir)}
     srefd = srec.get("reference")
     ref_labels, ref_files = None, []
     if srefd and srefd.get("camera") and ogc["reference_boundary"]:
@@ -587,6 +756,12 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                 if r["status"] != "DONE":
                     raise RuntimeError("build-graph failed: {}".format(r.get("reason")))
                 graph, gmeta = P.load_graph(out, g_hash, c_hash)
+            # opt-in DINO edge cue from configurable scales / compressed variant (cached, hash-checked); the stored
+            # cue is used unchanged with the default [1] / full
+            vcue = P.graph_feature_cues(out, cfg, g_hash, c_hash, graph, log)
+            if vcue is not None:
+                graph["v"], graph["v_valid"] = vcue["v"], vcue["v_valid"]
+                entry["graph_feature_cues"] = vcue["record"]
             geo = scene_geometry_arrays(gaussians)
             N = len(geo["means"])
             nrm = np.nan_to_num(graph["node_normal"])
@@ -631,7 +806,8 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                 # region association + voting replaces instance discovery (no seeded Potts / joint search first)
                 from fruit3dgspp.reasoning import mcm_instances as MI
                 mres = MI.extract_mcm_instances(dataset, out, cfg, srec, sem, cams, gaussians, pipe,
-                                                graph["node_h"], log)
+                                                graph["node_h"], log, graph_edges=(gi, gj, status),
+                                                checkpoint=(MI.view_checkpoint_dir(out, oid), digest))
                 inst, labels_sem, reason = mres["instance"], mres["semantic_class"], mres["reason"]
                 target = labels_sem == SC.TARGET
                 sinfo = mres["info"]
@@ -640,12 +816,17 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                 from fruit3dgspp.reasoning import seeded_region_growth as SRG
                 parent = SRG.load_verified_mcm_parent(
                     objects_dir(out, cfg["region_growth"]["seed_object_id"]), semantic_id, sem["class"], g_hash,
-                    c_hash, os.path.join(out, "provenance", "file_sha256.json"))
+                    c_hash, os.path.join(out, "provenance", "file_sha256.json"),
+                    with_instance_affinity=bool(cfg["region_growth"]["instance_affinity_enabled"]
+                                                or cfg["region_growth"]["reconcile_cores"]), n_edges=len(gi))
                 field = vf0 if (vf0 is not None and vf0.space_id == srec.get("space_id")) else None
                 if field is None and srec.get("space_id") and srec["space_id"] != VISUAL_SPACE_ID \
                         and space_scale(srec["space_id"])[0] == VISUAL_SPACE_ID:
                     # the semantic field scored a finer (".local<s>") sampling of the visual space: grow on that field
                     field = load_field_view(out, srec["space_id"], g_hash, c_hash, cfg, mmap=True)
+                if vcue is not None:
+                    # the same feature choice as the edge cue for the core descriptors (spec M2): first listed scale
+                    field = vcue["prototype_field"]
                 gres = SRG.grow_instances(parent, sem, gi, gj, geo["means"], graph["node_h"], cues, status, field,
                                           cfg, log=log)
                 inst, labels_sem, reason = gres["instance_id"], gres["semantic_class"], gres["reason"]
@@ -703,11 +884,14 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
         e_roi = roi[gi] & roi[gj]
         loc = np.full(N, -1, np.int64)
         loc[np.nonzero(roi)[0]] = np.arange(int(roi.sum()))
-        os.makedirs(os.path.join(odir, "graph"), exist_ok=True)
-        write_edge_ply(os.path.join(odir, "graph", "roi_edges.ply"), geo["means"][roi], loc[gi[e_roi]], loc[gj[e_roi]],
-                       [("status", status[e_roi].astype(np.int8)), ("affinity", w[e_roi].astype(np.float32))],
-                       [("gaussian_id", np.nonzero(roi)[0].astype(np.int32)),
-                        ("semantic_class", labels_sem[roi].astype(np.int8)), ("instance_id", inst[roi].astype(np.int32))])
+        if debug_enabled(cfg):                    # visual debug only (--debug)
+            os.makedirs(os.path.join(odir, "graph"), exist_ok=True)
+            write_edge_ply(os.path.join(odir, "graph", "roi_edges.ply"), geo["means"][roi], loc[gi[e_roi]],
+                           loc[gj[e_roi]],
+                           [("status", status[e_roi].astype(np.int8)), ("affinity", w[e_roi].astype(np.float32))],
+                           [("gaussian_id", np.nonzero(roi)[0].astype(np.int32)),
+                            ("semantic_class", labels_sem[roi].astype(np.int8)),
+                            ("instance_id", inst[roi].astype(np.int32))])
         if hyp_rec is not None:
             write_json(os.path.join(odir, "hypotheses.json"), hyp_rec)
         metric = bool(cfg["geometry"]["metric_validated"])
@@ -722,7 +906,7 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
             from fruit3dgspp.reasoning import mcm_instances as MI
             codes = MI.UNRESOLVED_REASONS
             MI.write_mcm_diagnostics(odir, mres, sem["class"], cfg["semantic_field"]["colors"],
-                                     int(cfg["mcm"]["export_views"]))
+                                     debug_count(cfg, cfg["mcm"]["export_views"]))
         if backend == "mcm_grow":
             codes = SRG.GROW_REASONS
             SRG.write_growth_diagnostics(odir, gres, geo["means"], {
@@ -733,7 +917,7 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                 "region_growth": cfg["region_growth"], "grow_version": SRG.GROW_VERSION,
                 "feature_space": None if field is None else field.space_id,
                 "mask_files_opened": list(hits), "note": "proposal-assisted (MCM parent), annotation-free"},
-                cfg["region_growth"]["export_debug"])
+                bool(cfg["region_growth"]["export_debug"]) and debug_enabled(cfg))
         summary = {"objects_version": OBJECTS_VERSION, "object_id": oid, "input_digest": digest, "backend": backend,
                    "semantic_id": semantic_id, "semantic_arm": srec.get("arm"), "geometry_hash": g_hash,
                    "camera_hash": c_hash, "units": "metres (validated)" if metric else
@@ -744,7 +928,9 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                    "segmentation": sinfo, "graph": {"surface_graph": gmeta.get("diagnostics"), "affinity": adiag,
                                                     "boundary_status": bstat, "boundary_thresholds": thr,
                                                     "boundary_cue_counts": {k: int(v.sum()) for k, v in flags.items()},
-                                                    "normal_orientation": orient_info},
+                                                    "normal_orientation": orient_info,
+                                                    "feature_cue": entry.get("graph_feature_cues") or
+                                                    "stored build-graph cue (scale 1, full field)"},
                    "gaussian_subsets": dict(subsets, definition={
                        "fruit_only.ply": "final semantic_class == target_fruit (object members + unassigned "
                                          "known fruit)",
@@ -756,14 +942,18 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                    "note": "objects are subsets of the original Gaussians (observed surfaces); fitted shapes are "
                            "INFERRED and kept separate from observed geometry"}
         write_json(os.path.join(odir, "objects.json"), summary)
-        if oc["export_views"] > 0:
-            _object_views(odir, cams[:int(oc["export_views"])], gaussians, pipe, inst)
+        n_ov = debug_count(cfg, oc["export_views"])
+        if n_ov > 0:
+            _object_views(odir, cams[:n_ov], gaussians, pipe, inst)
         log("[object-extract] {}: {} objects ({}), unresolved target Gaussians {}".format(
             oid, len(recs), backend, int(too_small.sum())))
         entry["gaussian_subsets"] = {k: v["path"] for k, v in subsets.items()}
         entry.update(status="DONE", output_dir=os.path.abspath(odir), predicted_unique_objects=len(recs),
                      scene_ply=p_scene, boundary_status=bstat)
     P.record_stage(out, "object_extract/" + oid, entry)
+    if backend == "mcm" and entry.get("status") == "DONE":
+        from fruit3dgspp.reasoning import mcm_instances as MI
+        MI.remove_view_checkpoint(MI.view_checkpoint_dir(out, oid), log)   # finished: the views are in odir
     return entry
 
 
@@ -794,8 +984,15 @@ def _grow_payload(out, cfg, semantic_id):
         "objects.json", "object_labels.npz", "mcm/votes.npz", "mcm/regions_global.json", "mcm/association_edges.npz")}
     graph = {n: file_fingerprint(os.path.join(graph_dir(out), n), memo) for n in ("surface_graph.json",
                                                                                  "surface_graph.npz")}
-    return {"region_growth": dict(rg), "grow_version": GROW_VERSION, "parent_digest": rec.get("input_digest"),
-            "parent_files_sha256": files, "graph_files_sha256": graph}
+    if rg["instance_affinity_enabled"] or rg["reconcile_cores"]:
+        p = os.path.join(pdir, "mcm", "instance_affinity.npz")
+        if not os.path.isfile(p):
+            raise ValueError("region_growth.instance_affinity_enabled / reconcile_cores need the parent's "
+                             "mcm/instance_affinity.npz: rerun the parent with mcm.instance_affinity=true")
+        files["mcm/instance_affinity.npz"] = file_fingerprint(p, memo)
+    from fruit3dgspp.config import identity_section
+    return {"region_growth": identity_section(cfg, "region_growth", dict(rg)), "grow_version": GROW_VERSION,
+            "parent_digest": rec.get("input_digest"), "parent_files_sha256": files, "graph_files_sha256": graph}
 
 
 def _mcm_payload(out, cfg):
@@ -807,9 +1004,10 @@ def _mcm_payload(out, cfg):
         raise ValueError("object-extract with backend mcm needs proposals: --region-id <reg_id> | latest "
                          "(run propose-regions first)")
     _, man = load_regions(out, mc["region_id"])
+    from fruit3dgspp.config import identity_section
     sam_only = set(SAM_SETTINGS) | {"sam_checkpoint", "sam_repo", "sam_device"}
-    return {"mcm": {k: v for k, v in mc.items() if k not in sam_only}, "mcm_version": MCM_VERSION,
-            "region_digest": man["input_digest"]}
+    return {"mcm": identity_section(cfg, "mcm", {k: v for k, v in mc.items() if k not in sam_only}),
+            "mcm_version": MCM_VERSION, "region_digest": man["input_digest"]}
 
 
 def read_reference_labels_checked(srefd):

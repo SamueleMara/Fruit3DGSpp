@@ -108,6 +108,7 @@ class McmExtractionTests(unittest.TestCase):
         self.cfg_overrides = ["semantic_field.fruit_type=lemon", "features.language_patch_source=backbone",
                               "features.scales=[1]", "semantic_field.view_voting=false", "objects.export_views=2",
                               "object_segmentation.min_object_gaussians=30", "mcm.export_views=2",
+                              "execution.debug=true",                     # panels / views / debug PLYs checked
                               "mcm.sam_checkpoint={}".format(self.ckpt), "mcm.sam_repo=\"\""]
         cfg = load_config(None, self.cfg_overrides)
         self.cfg = cfg

@@ -389,9 +389,12 @@ class VectorisedAssociationTests(unittest.TestCase):
                 np.testing.assert_array_equal(ne[k], re[k][~drop], "seed {} {}".format(seed, k))
             for k in MI._EDGE_FLOAT_COLS:
                 # cosines are float32 dot products: one matrix product instead of per-pair np.dot rounds
-                # differently by <= ~1e-7 (it enters the score); every other cue is computed identically
-                tol = 1e-6 if k in ("cosine", "score") else 1e-12
-                np.testing.assert_allclose(ne[k], re[k][~drop], rtol=0, atol=tol, equal_nan=True,
+                # differently by <= ~1e-7 (it enters the score); every other cue is computed identically.
+                # Diagnostic cues are stored float32 (MI._EDGE_DTYPES): equal to the reference rounded to float32
+                self.assertEqual(ne[k].dtype, MI._edge_dtype(k), k)
+                exp = re[k][~drop].astype(MI._edge_dtype(k))
+                tol = 1e-6 if k in ("cosine", "score") else (1e-12 if ne[k].dtype == np.float64 else 0.0)
+                np.testing.assert_allclose(ne[k], exp, rtol=0, atol=tol, equal_nan=True,
                                            err_msg="seed {} {}".format(seed, k))
             checked["cannot_kept"] += int((ne["status"] == 2).sum())
             checked["cannot_dropped"] += int(drop.sum())

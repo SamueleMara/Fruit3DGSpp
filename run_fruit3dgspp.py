@@ -37,6 +37,11 @@ Stages and the environment each runs in (see notes/fruit3dgspp_implementation_st
                              --region-id <id> (proposal-assisted, annotation-free; not mask-free); then
                              optionally object-extract --backend mcm_grow --seed-object-id <obj_mcm id>
                              (competitive region growing of the mcm cores over the stored surface graph)
+  debug-field        legacy  visual debugger: fixed-basis PCA renders / PLYs of the lifted DINOv3 field per scale and
+                             variant, four-class renders / PLYs (fixed palette, UNKNOWN = status), MCM association
+                             panels, instance / growth PLYs, native 3DGS subsets, manifest + index.html
+                             -> <out>/debug/<id> (--debug-dir); optional --semantic-id / --object-id (id or latest),
+                             --debug-scales 1,4, --debug-views N | all | img1,img2
   evaluate-3d        any     3D metrics of an extraction against an independent 3D reference (--reference-3d),
                              otherwise NOT_EVALUATED -> <out>/objects/<id>/metrics_3d.json
   run                legacy  lift -> [optimize] -> [compress] -> query -> instances -> visualize
@@ -73,6 +78,8 @@ Examples:
   python run_fruit3dgspp.py object-extract --config configs/fruit3dgspp/region_growth.yaml --dataset D \
       --geometry M --out R --semantic-id latest --seed-object-id latest [--set region_growth.mode=local]
   python run_fruit3dgspp.py evaluate-3d --out R --object-id latest [--reference-3d GT3D]
+  python run_fruit3dgspp.py debug-field --config configs/fruit3dgspp/multiscale_affinity.yaml --dataset D \
+      --geometry M --out R --semantic-id latest --object-id latest --debug-scales 1,4 --debug-views 3
 """
 
 import argparse
@@ -86,7 +93,7 @@ sys.path.insert(0, ROOT)
 
 COMMANDS = ["inspect", "extract", "encode-text", "lift", "observe", "build-graph", "mine-pairs", "train-field", "partition", "optimize-features", "compress", "query", "instances",
             "visualize", "evaluate", "run", "encode-classes", "semantic-debug", "encode-image-prompt",
-            "semantic-fit", "object-extract", "evaluate-3d", "propose-regions"]
+            "semantic-fit", "object-extract", "evaluate-3d", "propose-regions", "debug-field"]
 NEEDS = {"inspect": ("dataset", "geometry"), "extract": ("dataset",), "encode-text": ("prompt",),
          "lift": ("dataset", "geometry"), "observe": ("dataset", "geometry"), "build-graph": ("dataset", "geometry"),
          "mine-pairs": (), "train-field": (), "partition": (), "optimize-features": ("dataset", "geometry"), "compress": (),
@@ -97,7 +104,8 @@ NEEDS = {"inspect": ("dataset", "geometry"), "extract": ("dataset",), "encode-te
          "encode-classes": (), "semantic-debug": ("dataset", "geometry"),
          "encode-image-prompt": ("prompt_image", "prompt_mask"),
          "semantic-fit": ("dataset", "geometry", "mode"), "object-extract": ("dataset", "geometry", "semantic_id"),
-         "evaluate-3d": ("object_id",), "propose-regions": ("dataset", "semantic_id")}
+         "evaluate-3d": ("object_id",), "propose-regions": ("dataset", "semantic_id"),
+         "debug-field": ("dataset", "geometry")}
 # semantic-debug --field-id: which lifted field of the text-aligned space is debugged
 LIFTED_VARIANTS = ("direct", "optimized", "distilled")
 
@@ -148,12 +156,22 @@ def parse_args(argv=None):
                    "--object-id latest")
     p.add_argument("--object-id", help="object-extract: id to assign; evaluate-3d: the extraction (id or `latest`)")
     p.add_argument("--reference-3d", help="evaluate-3d: independent 3D reference folder (evaluation.load_gt layout)")
+    p.add_argument("--debug-scales", help="debug-field: comma-separated feature scales, e.g. 1,4 (default "
+                   "debug.scales, else every extracted scale with a lifted field)")
+    p.add_argument("--debug-views", help="debug-field: number of evenly spaced feature views (default "
+                   "debug.view_count), `all`, or comma-separated image names")
+    p.add_argument("--debug-dir", help="debug-field: parent folder of the debug output (default <out>/debug)")
     p.add_argument("--views", type=int, default=4, help="cameras rendered by visualize")
     p.add_argument("--partition", help="visualize: also draw <out>/partitions/<name> (e.g. direct or a field id)")
     p.add_argument("--device", help="override features.device and execution.device")
     p.add_argument("--seed", type=int, help="override execution.seed")
     p.add_argument("--resume", action="store_true",
-                   help="skip extraction / lifting / region proposals already up to date")
+                   help="skip work already done: cached extraction / lifting / region-proposal views; a semantic "
+                        "field or object extraction finished with the same input digest is reused")
+    p.add_argument("--debug", action="store_true",
+                   help="write the stages' visual debug outputs (mcm/views panels, objects views/*.png, "
+                        "graph/roi_edges.ply, growth debug PLYs; execution.debug, never part of an artifact id)")
+    p.add_argument("--result-json", help="also write the stage's result summary (status, ids) to this JSON file")
     p.add_argument("--dry-run", action="store_true", help="validate configuration, paths and estimate sizes only")
     return p.parse_args(argv)
 
@@ -200,7 +218,7 @@ def resolve_ids(args):
                          args.object_id if cmd == "object-extract" else None):
         raise SystemExit("{}: `latest` names an existing artifact, not an id to assign".format(cmd))
     try:
-        if args.semantic_id and cmd in ("propose-regions", "object-extract", "evaluate-3d"):
+        if args.semantic_id and cmd in ("propose-regions", "object-extract", "evaluate-3d", "debug-field"):
             args.semantic_id = run_ids.resolve(args.out, "semantics", args.semantic_id, flag="--semantic-id")
         if args.region_id:
             args.region_id = run_ids.resolve(args.out, "regions", args.region_id, semantic_id=args.semantic_id,
@@ -210,7 +228,7 @@ def resolve_ids(args):
             args.seed_object_id = run_ids.resolve(args.out, "objects", args.seed_object_id,
                                                   semantic_id=args.semantic_id, backend="mcm", flag="--seed-object-id")
             extra.append("region_growth.seed_object_id={}".format(args.seed_object_id))
-        if args.object_id and cmd == "evaluate-3d":
+        if args.object_id and cmd in ("evaluate-3d", "debug-field"):
             args.object_id = run_ids.resolve(args.out, "objects", args.object_id, semantic_id=args.semantic_id,
                                              backend=args.backend, flag="--object-id")
     except ValueError as e:
@@ -228,6 +246,8 @@ def main(argv=None):
         overrides += ["features.device={}".format(args.device), "execution.device={}".format(args.device)]
     if args.seed is not None:
         overrides.append("execution.seed={}".format(args.seed))
+    if args.debug:
+        overrides.append("execution.debug=true")
     if args.command == "semantic-debug" and args.field_id:
         if args.field_id not in LIFTED_VARIANTS:
             raise SystemExit("semantic-debug --field-id must be one of {}: the debugger scores text cosines, and only "
@@ -279,10 +299,11 @@ def main(argv=None):
         res = P.stage_encode_classes(args.out, cfg, args.class_set)
     elif args.command == "semantic-fit":
         from fruit3dgspp.object_extraction import stage_semantic_fit
-        res = stage_semantic_fit(args.dataset, args.geometry, args.out, cfg, args.semantic_id)
+        res = stage_semantic_fit(args.dataset, args.geometry, args.out, cfg, args.semantic_id, resume=args.resume)
     elif args.command == "object-extract":
         from fruit3dgspp.object_extraction import stage_object_extract
-        res = stage_object_extract(args.dataset, args.geometry, args.out, cfg, args.semantic_id, args.object_id)
+        res = stage_object_extract(args.dataset, args.geometry, args.out, cfg, args.semantic_id, args.object_id,
+                                   resume=args.resume)
     elif args.command == "propose-regions":
         from fruit3dgspp.features.mcm_regions import stage_propose_regions
         res = stage_propose_regions(args.dataset, args.out, cfg, args.semantic_id, args.images, resume=args.resume)
@@ -292,6 +313,14 @@ def main(argv=None):
     elif args.command == "semantic-debug":
         from fruit3dgspp.semantic_debugger import stage_semantic_debug
         res = stage_semantic_debug(args.dataset, args.geometry, args.out, cfg, args.debug_out)
+    elif args.command == "debug-field":
+        from fruit3dgspp.debug_field import stage_debug_field
+        try:
+            scales = [int(x) for x in args.debug_scales.split(",")] if args.debug_scales else None
+        except ValueError:
+            raise SystemExit("--debug-scales must be comma-separated integers, e.g. 1,4")
+        res = stage_debug_field(args.dataset, args.geometry, args.out, cfg, args.semantic_id, args.object_id,
+                                args.debug_dir, args.debug_views, scales, command=" ".join(sys.argv))
     elif args.command == "encode-image-prompt":
         res = P.stage_encode_image_prompt(args.out, cfg, args.prompt_image, args.prompt_mask, args.image_prompt)
     elif args.command == "encode-text":
@@ -339,6 +368,9 @@ def main(argv=None):
             res = P.stage_visualize(args.dataset, args.geometry, args.out, cfg, qid, args.views)
     summary = {k: v for k, v in res.items() if k not in ("config", "git", "environment")}
     print(json.dumps(summary, indent=2, default=str)[:4000])
+    if args.result_json:                         # machine-readable result (ids) for train_fruit3dgspp.py
+        with open(args.result_json, "w") as fh:
+            json.dump(summary, fh, indent=2, default=str)
     return 0 if res["status"] == "DONE" else 1
 
 

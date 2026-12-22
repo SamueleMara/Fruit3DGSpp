@@ -122,7 +122,8 @@ class ObjectExtractionStageTests(unittest.TestCase):
         self.cfg_overrides = ["semantic_field.fruit_type=lemon", "features.language_patch_source=backbone",
                               "features.scales=[1]", "semantic_field.view_voting=false",
                               "semantic_field.head.steps=30", "semantic_field.head.eval_every=5",
-                              "objects.export_views=2", "object_segmentation.min_object_gaussians=30"]
+                              "objects.export_views=2", "object_segmentation.min_object_gaussians=30",
+                              "execution.debug=true"]                     # views / roi_edges.ply checked
         cfg = load_config(None, self.cfg_overrides)
         self.cfg = cfg
         g_hash, c_hash = R.geometry_hash(gs), R.cameras_hash(cams)

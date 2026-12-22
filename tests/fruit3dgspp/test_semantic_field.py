@@ -82,6 +82,58 @@ class PromptAndPoolingTests(unittest.TestCase):
         for a, b in zip(SC.text_probabilities(cos, grouped, 0.01), SC.text_probabilities(cos, plain, 0.01)):
             np.testing.assert_array_equal(a, b)
 
+    def test_background_subclasses_fold_into_background(self):
+        """Sub-class families (ground / floor, sky / roof) compete in the softmax, then add their mass to background."""
+        fam = dict(FAMILIES, ground_floor=["floor", "ground", "grass"], sky_roof=["sky", "roof"])
+        fam["background"] = ["soil"]
+        sf = {"prompts": fam, "background_subclasses": ["ground_floor", "sky_roof"]}
+        act = SC.active_families(sf)
+        self.assertEqual(list(act), list(SC.CLASS_NAMES) + ["ground_floor", "sky_roof"])
+        self.assertEqual(list(SC.active_families(dict(sf, background_subclasses=[]))), list(SC.CLASS_NAMES))
+        for bad in (["leaf"], ["nope"], ["sky_roof", "sky_roof"]):
+            with self.assertRaises(ValueError):
+                SC.active_families(dict(sf, background_subclasses=bad))
+        flat = SC.fill_prompts(act, "lemon")
+        prompts = SC.all_prompts(flat)
+        self.assertEqual(prompts[-5:], ["floor", "ground", "grass", "sky", "roof"])
+        idx = SC.family_index(act, "lemon", prompts)
+        rng = np.random.RandomState(1)
+        cos = rng.uniform(-0.2, 0.4, (40, len(prompts)))
+        cos[0] = np.nan                                                   # invalid row stays NaN
+        tau = 0.02
+        S, L, P = SC.text_probabilities(cos, idx, tau)
+        self.assertEqual(P.shape, (40, 4))
+        self.assertTrue(np.all(np.isnan(P[0])))
+        # reference: softmax over the six families, then sub-class mass added to background
+        names, S6 = SC.family_scores(cos, idx, "logmeanexp", tau)
+        P6 = SC.softmax(S6 / tau)
+        want = P6[:, :4].copy()
+        want[:, 0] += P6[:, 4] + P6[:, 5]
+        np.testing.assert_allclose(P[1:], want[1:], rtol=1e-12)
+        np.testing.assert_allclose(S[1:, 1:], S6[1:, 1:4])                  # other classes: plain pooled scores
+        # a token on the ground: without the sub-class it is not background, with it it is
+        g = np.full((1, len(prompts)), 0.0)
+        g[0, prompts.index("ground")] = 0.35
+        g[0, prompts.index("a leaf")] = 0.2
+        four = SC.family_index(SC.active_families(dict(sf, background_subclasses=[])), "lemon", prompts)
+        self.assertEqual(int(np.argmax(SC.text_probabilities(g, four, tau)[2])), SC.CLASS_IDS["leaf"])
+        self.assertEqual(int(np.argmax(SC.text_probabilities(g, idx, tau)[2])), SC.CLASS_IDS["background"])
+        self.assertEqual(SC.background_subclass_winners(g, idx, tau),
+                         {"background": 0, "ground_floor": 1, "sky_roof": 0})
+        self.assertEqual(SC.background_subclass_winners(g, four, tau), {})
+
+    def test_default_background_subclasses(self):
+        from fruit3dgspp.config import load_config
+        sf = load_config(None, [])["semantic_field"]
+        act = SC.active_families(sf)
+        self.assertEqual(act["ground_floor"], ["floor", "ground", "grass"])
+        self.assertEqual(act["sky_roof"], ["sky", "roof"])
+        self.assertNotIn("floor", act["background"])                     # one family per prompt
+        self.assertEqual(list(SC.active_families(load_config(None, ["semantic_field.background_subclasses=[]"])
+                                                 ["semantic_field"])), list(SC.CLASS_NAMES))
+        with self.assertRaises(ValueError):
+            load_config(None, ["semantic_field.background_subclasses=[grass]"])
+
     def test_logmeanexp_is_count_normalised(self):
         """Duplicating a prompt does not change its class score (a sum-pool would grow by log 2)."""
         cos = np.array([[0.3, 0.1, 0.2]])

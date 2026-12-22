@@ -17,6 +17,8 @@ Environment per stage:
                                                  view, else modern env (DINOv3)
 """
 
+import hashlib
+import json
 import os
 import platform
 import resource
@@ -230,15 +232,15 @@ def stage_extract(dataset, out, cfg, images_subdir="images", resume=False):
 
 
 def class_set_prompts(cfg, class_set):
-    """Every prompt of a class set: "semantic_debugger" (3 classes) or "semantic_field" (4 classes,
-    species filled in from semantic_field.fruit_type)."""
+    """Every prompt of a class set: "semantic_debugger" (3 classes) or "semantic_field" (4 classes plus the
+    background sub-classes of semantic_field.background_subclasses, species filled in from semantic_field.fruit_type)."""
     if class_set == "semantic_debugger":
         from fruit3dgspp.reasoning.semantic_debug import all_prompts
         return all_prompts(cfg["semantic_debugger"]["prompts"])
     if class_set == "semantic_field":
         from fruit3dgspp.reasoning import semantic_classes as SC
         sf = cfg["semantic_field"]
-        return SC.all_prompts(SC.fill_prompts(sf["prompts"], sf["fruit_type"]))
+        return SC.all_prompts(SC.fill_prompts(SC.active_families(sf), sf["fruit_type"]))
     raise ValueError("unknown class set {!r}".format(class_set))
 
 
@@ -493,7 +495,9 @@ def stage_compress(out, cfg, dims=None, source_variant=""):
     with _Stage(cfg) as entry:
         res = {}
         for space in _lifted_spaces(out, source_variant):
-            fld = read_lifted_field(out, space, variant=source_variant)
+            # memory-mapped [N, D] (fit_pca samples rows, encode / quality read in chunks): never a resident
+            # full teacher field (12.8 GB at tree scale)
+            fld = read_lifted_field(out, space, variant=source_variant, mmap=True)
             res[space] = {}
             for d in dims:
                 t0 = time.time()
@@ -606,6 +610,78 @@ def stage_build_graph(dataset, geometry, out, cfg):
     entry["mask_files_opened"] = list(hits)
     record_stage(out, "build_graph", entry)
     return entry
+
+
+def graph_feature_cues(out, cfg, geometry_hash, camera_hash, graph, log=print):
+    """Opt-in DINO edge cue of the stored surface graph from configurable scales / variant (spec M2), or None.
+
+    With graph.visual_feature_scales == [1] and visual_feature_variant == "full" the stored build-graph cue is
+    the cue (None is returned; nothing is computed). Otherwise, per edge (i, j) and listed scale s whose field
+    is valid at both endpoints, r_s = min(rel_s(i), rel_s(j)) with the lift reliability of
+    reasoning.multiscale_semantics (support and view saturation, dispersion penalty; semantic_field.reliability)
+    and
+        v = sum_s r_s (1 - cos_s(i, j)) / sum_s r_s,   v_valid = sum_s r_s > 0,
+    where cos is FieldView.edge_cos (exact decoded cosine for pca<d>). A missing cue is omitted, never set
+    favourable. Topology and view evidence are never rebuilt. Cached under <out>/graph/feature_cues/<digest>.npz
+    (+ .json with the graph file sha256, field metadata hashes, PCA provenance and settings); a stale cache
+    (other digest) is never read.
+
+    Returns dict v [E], v_valid [E], record, prototype_field (FieldView of the first listed scale: growth core
+    descriptors use the same choice).
+    """
+    from fruit3dgspp.features.encoders import VISUAL_SPACE_ID, scale_space_id
+    from fruit3dgspp.features.field_access import open_field
+    from fruit3dgspp.provenance import file_fingerprint
+    from fruit3dgspp.reasoning.multiscale_semantics import lift_reliability, quantiles
+    g = cfg["graph"]
+    scales, variant = list(g["visual_feature_scales"]), g["visual_feature_variant"]
+    if scales == [1] and variant == "full":
+        return None
+    memo = os.path.join(out, "provenance", "file_sha256.json")
+    fields, src = [], {}
+    for s in scales:
+        space = scale_space_id(VISUAL_SPACE_ID, s)
+        fv = open_field(out, space, variant, geometry_hash, camera_hash)
+        fields.append(fv)
+        src[str(s)] = {"space_id": space, "variant": variant, "num_gaussians": len(fv.valid),
+                       "pca_provenance": fv.meta.get("pca_provenance"),
+                       "field_meta_hashes": {k: fv.meta.get(k) for k in ("geometry_hash", "camera_hash")}}
+    rel = cfg["semantic_field"]["reliability"]
+    payload = {"graph_files": {n: file_fingerprint(os.path.join(graph_dir(out), n), memo)
+                               for n in ("surface_graph.json", "surface_graph.npz")},
+               "scales": scales, "variant": variant, "reliability": rel, "sources": src, "version": "1"}
+    digest = hashlib.sha1(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:12]
+    d = os.path.join(graph_dir(out), "feature_cues")
+    path = os.path.join(d, digest + ".npz")
+    rec = dict(payload, digest=digest, path=os.path.abspath(path),
+               rule="v = reliability-weighted mean of (1 - cos) over scales valid at both endpoints")
+    if os.path.isfile(path) and os.path.isfile(os.path.join(d, digest + ".json")):
+        z = np.load(path)
+        log("[object-extract] graph feature cue: cached {}".format(path))
+        return {"v": z["v"], "v_valid": z["v_valid"], "record": rec, "prototype_field": fields[0]}
+    i, j = graph["i"], graph["j"]
+    num, den = np.zeros(len(i)), np.zeros(len(i))
+    for s, fv in zip(scales, fields):
+        r = lift_reliability(fv.valid, fv.support, fv.n_views, fv.dispersion, rel)
+        re = np.minimum(r[i], r[j])
+        ok = re > 0
+        cos = np.zeros(len(i))
+        if ok.any():
+            cos[ok] = fv.edge_cos(i[ok], j[ok])
+        num += np.where(ok, re * (1.0 - cos), 0.0)
+        den += np.where(ok, re, 0.0)
+        src[str(s)]["edges_valid"] = int(ok.sum())
+        log("[object-extract] graph feature cue scale {} ({}): {} of {} edges valid".format(
+            s, variant, int(ok.sum()), len(i)))
+    v_valid = den > 0
+    v = np.where(v_valid, num / np.where(v_valid, den, 1.0), np.nan)
+    rec.update(edges=int(len(i)), edges_valid=int(v_valid.sum()), v_quantiles=quantiles(v[v_valid]),
+               stored_v_quantiles=quantiles(np.asarray(graph["v"])[np.asarray(graph["v_valid"], bool)])
+               if "v" in graph else None)
+    os.makedirs(d, exist_ok=True)
+    np.savez(path, v=v, v_valid=v_valid)
+    write_json(os.path.join(d, digest + ".json"), rec)
+    return {"v": v, "v_valid": v_valid, "record": rec, "prototype_field": fields[0]}
 
 
 def load_graph(out, geometry_hash=None, camera_hash=None):

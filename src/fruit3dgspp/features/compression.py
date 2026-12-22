@@ -97,15 +97,18 @@ def compression_quality(model, features, valid, latents, sample=100000, seed=0):
     idx = np.nonzero(valid)[0]
     rng = np.random.default_rng(seed)
     if idx.size > sample:
-        idx = rng.choice(idx, size=sample, replace=False)
+        idx = np.sort(rng.choice(idx, size=sample, replace=False))   # sorted: sequential reads of a memory map
     f = np.asarray(features[idx], dtype=np.float64)
     g = decode(model, latents[idx]).astype(np.float64)
     cos = np.einsum("nd,nd->n", f, g) / np.maximum(np.linalg.norm(f, axis=1) * np.linalg.norm(g, axis=1), 1e-30)
     N, D = features.shape
     d = model.basis.shape[1]
-    return {"dim": int(d), "evaluated_rows": int(idx.size),
+    return {"dim": int(d), "evaluated_rows": int(idx.size), "sample_seed": int(seed),
             "mean_cos_reconstruction": float(cos.mean()) if cos.size else None,
             "p05_cos_reconstruction": float(np.percentile(cos, 5)) if cos.size else None,
+            "cos_reconstruction_quantiles": {"p01": float(np.percentile(cos, 1)), "p05": float(np.percentile(cos, 5)),
+                                             "p25": float(np.percentile(cos, 25)), "p50": float(np.percentile(cos, 50))}
+            if cos.size else None,
             "explained_variance": float(model.explained_variance_ratio.sum()),
             "bytes_uncompressed_float32": int(N * D * 4), "bytes_latents_float32": int(N * d * 4),
             "bytes_model": int((D + D * d) * 4)}

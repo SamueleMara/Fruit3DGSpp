@@ -46,6 +46,25 @@ D. Seed prototypes (prototype_count > 0): unit DINOv3 features of the label's co
 F. Seedless discovery (discover_seedless): components of the still unassigned eligible nodes on the same
    traversable graph are reported as CANDIDATES (never counted, never promoted in this version).
 
+G. Instance affinity (opt-in, spec Fruit3DGSpp_CODEX_Multiscale_Semantics_Instance_Affinity_Visual_Debug.md M5;
+   the parent must be run with mcm.instance_affinity, evidence in mcm/instance_affinity.npz, see
+   reasoning.instance_affinity). instance_affinity_enabled and lambda_inst > 0:
+       L_new = L + lambda_inst r_inst (-log max(a_inst, 1e-6))
+   (r_inst = 0 without evidence: neutral) and a verified hard instance boundary is a veto (EDGE_CAUSE 6).
+   lambda_inst = 0 or disabled: the edges are those of B exactly. Note -log a_inst > 0 for every a_inst < 1:
+   an edge with weak positive evidence costs slightly more than an edge without evidence (formula of the spec).
+   reconcile_cores: adjacent parent cores with positive pooled cross-view evidence, no verified hard
+   cannot-link, a low hard-boundary share and an identifiable union shape are merged into one derived seed set
+   (instance_affinity.reconcile_cores; growth/reconciliation.json). The parent artifact is never changed.
+   grow_supported_unknown: after growth, an UNKNOWN Gaussian (valid, finite P, n_views >= unknown_min_views,
+   argmax target_fruit with P_fruit - max P_nonfruit >= unknown_target_margin, parent non-fruit vote mass not
+   above its cluster mass) joins label k when it has a stored edge to a member of exactly one label (within
+   unknown_max_hops rounds, later rounds may attach to earlier recovered nodes), that edge is not a hard
+   boundary, satisfies the gap gate and, with instance_affinity_enabled, carries positive instance evidence
+   (a_inst > 0.5, r_inst > 0) and is not a hard instance boundary. Recovered Gaussians get semantic class
+   target_fruit in the output (origin 3); several adjacent labels -> not recovered (counted).
+   growth_origin: 0 none, 1 core, 2 grown known, 3 recovered unknown, 4 core merged into another label.
+
 Reason codes keep the parent's 0..6 and add GROW_REASONS 7..15; every unassigned eligible node also carries
 independent failure flag bits (FLAG_BITS).
 """
@@ -69,28 +88,35 @@ TERMINAL_ORDER = (NOT_IN_GRAPH, LOW_AFFINITY, HARD_BOUNDARY, SEEDLESS_UNRESOLVED
                   CONTRADICTORY_EVIDENCE, COMPETITIVE_AMBIGUITY, PATH_BLOCKED)
 FLAG_BITS = {c: 1 << k for k, c in enumerate(sorted(GROW_REASONS)) if c >= NOT_IN_GRAPH}
 EDGE_CAUSE = {0: "retained", 1: "endpoint_not_eligible", 2: "invalid_spacing", 3: "relative_gap",
-              4: "low_affinity", 5: "hard_boundary"}
+              4: "low_affinity", 5: "hard_boundary", 6: "hard_instance_boundary"}
+GROWTH_ORIGIN = {0: "none", 1: "core", 2: "grown_known", 3: "recovered_unknown", 4: "merged_core"}
+INSTANCE_EPS = 1e-6
 MIN_STEP = 0.05                                  # minimum edge length (local spacing units) of the path cost
 
 
 # ------------------------------------------------------------------ A. parent
 
-def load_verified_mcm_parent(odir, semantic_id, sem_class, g_hash, c_hash, memo_path=None):
+def load_verified_mcm_parent(odir, semantic_id, sem_class, g_hash, c_hash, memo_path=None,
+                             with_instance_affinity=False, n_edges=None):
     """Read and verify a finished `mcm` extraction used as seed cores -> parent dict.
 
     Args:
         odir: <out>/objects/<parent id>; semantic_id: the semantic field of this run;
         sem_class: [N] class of that field (checked against the parent's stored original classes);
-        g_hash / c_hash: geometry / camera hashes of this run; memo_path: sha256 memo (provenance).
+        g_hash / c_hash: geometry / camera hashes of this run; memo_path: sha256 memo (provenance);
+        with_instance_affinity: also read mcm/instance_affinity.npz (must exist; its graph edge count must equal
+        n_edges, the stored graph of this run).
     Returns: dict(object_id, record, instance [N] int64, semantic_class [N], reason [N], votes dict,
-        object_to_cluster {object id: cluster id}, files [{path, sha256}], digest, checks).
+        object_to_cluster {object id: cluster id}, hard_object_pairs (set of (k, l) objects with a hard
+        cannot-link between regions of their clusters), instance_evidence (npz dict or None), files
+        [{path, sha256}], digest, checks).
     Raises ValueError for a stale / foreign / incomplete parent (descriptive reason).
     """
     import os
     from fruit3dgspp.io import read_json, sha256_file
     from fruit3dgspp.provenance import file_fingerprint
     names = ("objects.json", "object_labels.npz", "mcm/votes.npz", "mcm/regions_global.json",
-             "mcm/association_edges.npz")
+             "mcm/association_edges.npz") + (("mcm/instance_affinity.npz",) if with_instance_affinity else ())
     missing = [n for n in names if not os.path.isfile(os.path.join(odir, n))]
     if missing:
         raise ValueError("seed parent {}: missing {}".format(odir, ", ".join(missing)))
@@ -125,6 +151,29 @@ def load_verified_mcm_parent(odir, semantic_id, sem_class, g_hash, c_hash, memo_
     o2c = {int(k): int(v) for k, v in rg["info"]["decision"]["object_to_cluster"].items()}
     if sorted(o2c) != ids:
         raise ValueError("seed parent {}: object_to_cluster keys {} != object ids {}".format(pid, sorted(o2c), ids))
+    # verified-different object pairs: association status 2 between regions of two object clusters (baseline
+    # association: every cannot-link; relation_evidence: DIFFERENT_HARD only)
+    g2c = {}
+    for vw in rg.get("views", []):
+        for r in vw["regions"]:
+            if r.get("candidate_cluster") is not None:
+                g2c[int(r["global_region"])] = int(r["candidate_cluster"])
+    c2o = {c: o for o, c in o2c.items()}
+    ae = np.load(os.path.join(odir, "mcm", "association_edges.npz"))
+    hard_pairs = set()
+    has_status = all(k in ae.files for k in ("a", "b", "status"))
+    sel = (ae["status"] == 2) if has_status else np.zeros(0, bool)
+    for a_, b_ in zip(ae["a"][sel] if has_status else [], ae["b"][sel] if has_status else []):
+        ka, kb = c2o.get(g2c.get(int(a_), -1)), c2o.get(g2c.get(int(b_), -1))
+        if ka is not None and kb is not None and ka != kb:
+            hard_pairs.add((min(ka, kb), max(ka, kb)))
+    inst_ev = None
+    if with_instance_affinity:
+        inst_ev = dict(np.load(os.path.join(odir, "mcm", "instance_affinity.npz")))
+        ne = int(inst_ev["n_graph_edges"])
+        if n_edges is not None and ne != int(n_edges):
+            raise ValueError("seed parent {}: instance_affinity.npz was computed on {} graph edges, the stored "
+                             "graph has {}".format(pid, ne, n_edges))
     files = []
     for n in names:
         p = os.path.join(odir, n)
@@ -132,10 +181,15 @@ def load_verified_mcm_parent(odir, semantic_id, sem_class, g_hash, c_hash, memo_
         files.append({"path": os.path.abspath(p), "sha256": h, "origin": "mcm parent {}".format(pid)})
     return {"object_id": pid, "record": rec, "instance": inst, "semantic_class": lab["semantic_class"].astype(np.int64),
             "reason": lab["unresolved_reason"].astype(np.int64), "votes": votes, "object_to_cluster": o2c,
+            "hard_object_pairs": hard_pairs, "instance_evidence": inst_ev,
             "files": files, "digest": rec.get("input_digest"),
             "checks": {"backend": "mcm", "semantic_id": "verified", "geometry_camera_hash": "verified",
                        "rows": N, "membership_equals_votes": "verified", "original_classes_equal_field": "verified",
-                       "object_to_cluster": "verified", "parent_semantic_digest": "unavailable (not stored by "
+                       "object_to_cluster": "verified",
+                       "hard_object_pairs": "from association edges" if has_status else
+                       "unavailable (association_edges.npz has no a / b / status arrays)",
+                       "instance_affinity_edges": "verified" if inst_ev is not None
+                       else "not requested", "parent_semantic_digest": "unavailable (not stored by "
                        "the parent; field identity verified through the per-Gaussian class vector)"}}
 
 
@@ -164,15 +218,22 @@ def seed_sets(parent, sem_class, eligible):
 
 # ------------------------------------------------------------------ B. edges
 
-def edge_model(gi, gj, means, h, eligible, cues, status, rg):
-    """Costs, affinities and traversability of every stored graph edge (module doc, B).
+def instance_cue_active(rg, inst):
+    """True when the instance-affinity edge cue applies (module doc, G): enabled, lambda_inst > 0, evidence."""
+    return inst is not None and bool(rg.get("instance_affinity_enabled")) and float(rg.get("lambda_inst", 0)) > 0
+
+
+def edge_model(gi, gj, means, h, eligible, cues, status, rg, inst=None):
+    """Costs, affinities and traversability of every stored graph edge (module doc, B and G).
 
     Args:
         gi, gj: [E] stored undirected graph edges (original order); means [N, 3]; h [N] stored spacing;
         eligible [N] bool; cues: object_graph.edge_cues dict ((values, valid) per cue: m, v, plane);
-        status [E] object_graph boundary status; rg: region_growth config.
+        status [E] object_graph boundary status; rg: region_growth config; inst: instance_affinity.
+        full_edge_arrays of the parent evidence (None: no instance cue).
     Returns: dict with d, L, a, term costs / validities, traversable [E] bool, cause [E] int8 (EDGE_CAUSE),
-        hard [E] bool (status == 2) and summary diagnostics.
+        hard [E] bool (status == 2), cost_inst [E] (zeros when inactive), inst_hard [E] bool and summary
+        diagnostics.
     """
     gi, gj = np.asarray(gi, np.int64), np.asarray(gj, np.int64)
     E = len(gi)
@@ -201,6 +262,13 @@ def edge_model(gi, gj, means, h, eligible, cues, status, rg):
     hard = np.asarray(status) == 2
     if rg["respect_boundaries"]:
         L = L + np.where(np.asarray(status) == 1, rg["weak_boundary_penalty"], 0.0)
+    cost_inst, inst_hard = np.zeros(E), np.zeros(E, bool)
+    if instance_cue_active(rg, inst):
+        # L_new = L + lambda r (-log a): r = 0 where there is no co-membership evidence (neutral)
+        cost_inst = float(rg["lambda_inst"]) * inst["reliability"] * \
+            -np.log(np.clip(inst["affinity"], INSTANCE_EPS, 1.0))
+        inst_hard = inst["hard"].astype(bool)
+        L = L + cost_inst
     a = np.exp(-L)
     cause = np.zeros(E, np.int8)
     cause[~el] = 1
@@ -210,6 +278,7 @@ def edge_model(gi, gj, means, h, eligible, cues, status, rg):
     cause[rest & (a < rg["min_edge_affinity"])] = 4
     if rg["respect_boundaries"]:
         cause[(cause == 0) & hard] = 5
+    cause[(cause == 0) & inst_hard] = 6
     trav = cause == 0
     diag = {"edges_total": int(E), "edges_between_eligible": int(el.sum()),
             "removed_by_cause": {EDGE_CAUSE[k]: int((cause == k).sum()) for k in EDGE_CAUSE},
@@ -222,7 +291,14 @@ def edge_model(gi, gj, means, h, eligible, cues, status, rg):
             [("cost_" + k, c, ok & el) for k, (c, ok) in terms.items()]:
         vals = arr[ok & np.isfinite(arr)]
         diag["quantiles_on_eligible_edges"][name] = np.quantile(vals, q).round(4).tolist() if vals.size else None
-    return {"d": d, "L": L, "a": a, "terms": terms, "traversable": trav, "cause": cause, "hard": hard, "diag": diag}
+    if instance_cue_active(rg, inst):
+        ev = el & (inst["reliability"] > 0)
+        diag["instance_cue"] = {"lambda_inst": float(rg["lambda_inst"]), "eligible_edges_with_evidence": int(ev.sum()),
+                                "hard_instance_vetoes": int((cause == 6).sum()),
+                                "cost_quantiles_on_evidence_edges": np.quantile(cost_inst[ev], q).round(4).tolist()
+                                if ev.any() else None}
+    return {"d": d, "L": L, "a": a, "terms": terms, "traversable": trav, "cause": cause, "hard": hard,
+            "cost_inst": cost_inst, "inst_hard": inst_hard, "diag": diag}
 
 
 def _csr(n, i, j, val):
@@ -581,6 +657,58 @@ def discover_candidates(n, gi, gj, trav, eligible, labels, means, p_fruit, votes
     return cid, recs
 
 
+def recover_supported_unknown(labels, sem, gi, gj, d, status, votes, rg, inst=None, max_gap=np.inf):
+    """Supported-unknown recovery (module doc, G) -> (labels [N] with recovered nodes, recovered [N] bool, report).
+
+    Args:
+        labels [N] final labels after growth (-1 none; never changed where >= 0); sem: semantic_field arrays
+        (class, valid, n_views, p_final); gi, gj, d, status [E]: stored edges, relative gap, boundary status;
+        votes: parent votes (nonfruit, cluster_mass); rg: region_growth config; inst: full_edge_arrays or None
+        (required positive evidence when instance_affinity_enabled); max_gap: relative-gap gate.
+    """
+    labels = np.asarray(labels, np.int64).copy()
+    P = np.asarray(sem["p_final"], np.float64)
+    cls = np.asarray(sem["class"], np.int64)
+    ok = np.asarray(sem["valid"], bool) & np.all(np.isfinite(P), axis=1)
+    Pz = np.where(ok[:, None], P, 0.0)
+    margin = Pz[:, 1] - np.max(Pz[:, [0, 2, 3]], axis=1)
+    nf, cm = np.asarray(votes["nonfruit"], np.float64), np.asarray(votes["cluster_mass"], np.float64)
+    veto_votes = (nf > 0) & (nf > cm)
+    cand = (cls < 0) & ok & (np.asarray(sem["n_views"]) >= rg["unknown_min_views"]) & \
+        (np.argmax(Pz, axis=1) == 1) & (margin >= rg["unknown_target_margin"]) & ~veto_votes
+    e_ok = (np.asarray(status) != 2) & (np.asarray(d) <= max_gap)
+    need_inst = bool(rg.get("instance_affinity_enabled"))
+    if need_inst:
+        if inst is None:
+            raise ValueError("grow_supported_unknown with instance_affinity_enabled needs the parent evidence")
+        e_ok &= (inst["affinity"] > 0.5) & (inst["reliability"] > 0) & ~inst["hard"]
+    rep = {"candidates": int(cand.sum()), "vetoed_by_parent_nonfruit_votes": int(((cls < 0) & veto_votes).sum()),
+           "rounds": [], "instance_evidence_required": need_inst}
+    recovered = np.zeros(len(labels), bool)
+    gi, gj = np.asarray(gi, np.int64), np.asarray(gj, np.int64)
+    for _ in range(int(rg["unknown_max_hops"])):
+        # directed views of the usable edges: unlabelled candidate -> labelled neighbour
+        src = np.r_[gi[e_ok], gj[e_ok]]
+        dst = np.r_[gj[e_ok], gi[e_ok]]
+        sel = cand & (labels < 0)
+        m = sel[src] & (labels[dst] >= 0)
+        s_, k_ = src[m], labels[dst[m]]
+        if not s_.size:
+            break
+        key = np.unique(s_ * (labels.max() + 1) + k_)
+        node, lab = key // (labels.max() + 1), key % (labels.max() + 1)
+        uniq, cnt = np.unique(node, return_counts=True)
+        one = uniq[cnt == 1]
+        acc = np.isin(node, one)
+        labels[node[acc]] = lab[acc]
+        recovered[node[acc]] = True
+        rep["rounds"].append({"recovered": int(acc.sum()), "ambiguous_multiple_labels": int((cnt > 1).sum())})
+        if not acc.any():
+            break
+    rep["recovered"] = int(recovered.sum())
+    return labels, recovered, rep
+
+
 def grow_instances(parent, sem, gi, gj, means, h, cues, status, field, cfg, log=print):
     """mcm_grow: seeds -> grown instances (module doc). Pure numpy / scipy on stored artifacts.
 
@@ -598,14 +726,30 @@ def grow_instances(parent, sem, gi, gj, means, h, cues, status, field, cfg, log=
     cls = sem["class"].astype(np.int64)
     eligible = sem["valid"].astype(bool) & np.isfinite(P) & (cls == 1)
     from fruit3dgspp.progress import phase
+    from fruit3dgspp.reasoning import instance_affinity as IA
     seeds, srep = seed_sets(parent, cls, eligible)
+    parent_seeds = seeds.copy()
+    inst_full = None
+    if parent.get("instance_evidence") is not None:
+        inst_full = IA.full_edge_arrays(len(gi), parent["instance_evidence"])
+    if (rg["instance_affinity_enabled"] or rg["reconcile_cores"]) and inst_full is None:
+        raise ValueError("region_growth instance_affinity_enabled / reconcile_cores need the parent's instance "
+                         "evidence (load_verified_mcm_parent with_instance_affinity)")
+    rec_rec = None
+    if rg["reconcile_cores"] and srep["seed_gaussians"]:
+        with phase("[mcm_grow] core reconciliation (positive cross-view evidence only)", log):
+            seeds, rec_rec = IA.reconcile_cores(parent_seeds, gi, gj, status, inst_full,
+                                                parent.get("hard_object_pairs", set()), means, rg, cfg["objects"])
+        log("[mcm_grow] core reconciliation: {} candidate pairs, merges {}".format(
+            len(rec_rec["candidates"]), rec_rec["merges"] or "none"))
+        srep["seed_labels"] = sorted(int(k) for k in np.unique(seeds[seeds >= 0]))
     log("[mcm_grow] parent {}: {} objects, {} core Gaussians; {} eligible known-fruit Gaussians; mode {}".format(
         parent["object_id"], len(srep["seed_labels"]), srep["seed_gaussians"], int(eligible.sum()), rg["mode"]))
     in_graph = np.zeros(N, bool)
     in_graph[gi] = True
     in_graph[gj] = True
     with phase("[mcm_grow] edge costs on {} stored graph edges".format(len(gi)), log):
-        em = edge_model(gi, gj, means, h, eligible | (seeds >= 0), cues, status, rg)
+        em = edge_model(gi, gj, means, h, eligible | (seeds >= 0), cues, status, rg, inst_full)
     log("[mcm_grow] traversable edges {}; removed by cause {}; cues {}".format(
         int(em["traversable"].sum()), {k: v for k, v in em["diag"]["removed_by_cause"].items() if v},
         em["diag"].get("terms_enabled")))
@@ -693,6 +837,19 @@ def grow_instances(parent, sem, gi, gj, means, h, cues, status, field, cfg, log=
                                                  parent["votes"], parent["object_to_cluster"],
                                                  cfg["object_segmentation"]["min_object_gaussians"])
         flags[(cand_id >= 0) & unassigned & _has(flags, (UNREACHABLE,))] |= FLAG_BITS[SEEDLESS_UNRESOLVED]
+    recovered = np.zeros(N, bool)
+    if rg["grow_supported_unknown"]:
+        with phase("[mcm_grow] supported-unknown recovery", log):
+            labels_final, recovered, urep = recover_supported_unknown(
+                labels_final, sem, gi, gj, em["d"], status, parent["votes"], rg, inst_full, rg["max_relative_gap"])
+        log("[mcm_grow] supported-unknown recovery: {} candidates, {} recovered".format(urep["candidates"],
+                                                                                     urep["recovered"]))
+        info["unknown_recovery"] = urep
+    origin = np.zeros(N, np.int8)
+    origin[parent_seeds >= 0] = 1
+    origin[(parent_seeds >= 0) & (seeds != parent_seeds)] = 4
+    origin[(labels_final >= 0) & (seeds < 0) & ~recovered] = 2
+    origin[recovered] = 3
     reason = parent["reason"].copy()
     reason[(labels_final >= 0)] = 0
     for code in reversed(TERMINAL_ORDER):          # earliest code in TERMINAL_ORDER wins
@@ -701,10 +858,11 @@ def grow_instances(parent, sem, gi, gj, means, h, cues, status, field, cfg, log=
     rest = unassigned & (flags == 0)
     reason[rest] = UNREACHABLE                    # e.g. local mode: never reached by any frontier
     flags[rest] |= FLAG_BITS[UNREACHABLE]
-    grown = (labels_final >= 0) & (seeds < 0)
+    grown = (labels_final >= 0) & (seeds < 0) & ~recovered
     per = {}
     for k in srep["seed_labels"]:
         per[str(k)] = {"seed": int((seeds == k).sum()), "added": int(((labels_final == k) & grown).sum()),
+                       "recovered_unknown": int(((labels_final == k) & recovered).sum()),
                        "final": int((labels_final == k).sum())}
     touch = trav & (labels_final[gi] >= 0) & (labels_final[gj] >= 0) & (labels_final[gi] != labels_final[gj])
     pairs = {}
@@ -720,9 +878,16 @@ def grow_instances(parent, sem, gi, gj, means, h, cues, status, field, cfg, log=
                 unassigned_by_reason={GROW_REASONS[c]: int((reason[unassigned] == c).sum()) for c in TERMINAL_ORDER},
                 touching_label_pairs_on_traversable_edges=pairs,
                 seedless_candidates=len(cand_recs), seedless_candidates_counted=0,
+                recovered_unknown_gaussians=int(recovered.sum()),
+                growth_origin_counts={GROWTH_ORIGIN[k]: int((origin == k).sum()) for k in GROWTH_ORIGIN},
+                reconciliation=None if rec_rec is None else {"candidate_pairs": len(rec_rec["candidates"]),
+                                                             "merges": rec_rec["merges"]},
                 note="seeded growth over stored artifacts; reduced unassigned counts are not accuracy; "
                      "proposal-assisted (MCM parent), annotation-free")
+    out_cls = parent["semantic_class"].copy()
+    out_cls[recovered] = 1                          # recovered unknowns become target_fruit members (origin 3)
     labels_npz = dict(gaussian_id=np.arange(N, dtype=np.int64), seed_instance=seeds.astype(np.int32),
+                      parent_seed_instance=parent_seeds.astype(np.int32), growth_origin=origin,
                       final_instance=labels_final.astype(np.int32), is_core=(seeds >= 0),
                       eligible=eligible, growth_round=rnd, parent_reason=parent["reason"].astype(np.int8),
                       final_reason=reason.astype(np.int8), reject_flags=flags, candidate_id=cand_id.astype(np.int32),
@@ -734,8 +899,14 @@ def grow_instances(parent, sem, gi, gj, means, h, cues, status, field, cfg, log=
                      traversable=trav[e_roi], cause=em["cause"][e_roi],
                      **{"cost_" + k: c[e_roi].astype(np.float32) for k, (c, ok) in em["terms"].items()},
                      **{"valid_" + k: ok[e_roi] for k, (c, ok) in em["terms"].items()})
-    return {"instance_id": labels_final, "semantic_class": parent["semantic_class"].copy(), "reason": reason,
-            "info": info, "labels": labels_npz, "edges": edges_npz, "candidates": cand_recs}
+    if inst_full is not None:
+        edges_npz.update(cost_inst=em["cost_inst"][e_roi].astype(np.float32),
+                         inst_affinity=inst_full["affinity"][e_roi].astype(np.float32),
+                         inst_reliability=inst_full["reliability"][e_roi].astype(np.float32),
+                         inst_hard=inst_full["hard"][e_roi])
+    return {"instance_id": labels_final, "semantic_class": out_cls, "reason": reason,
+            "info": info, "labels": labels_npz, "edges": edges_npz, "candidates": cand_recs,
+            "reconciliation": rec_rec}
 
 
 def _touched(n, gi, gj, mask):
@@ -804,7 +975,9 @@ def write_growth_diagnostics(odir, res, means, manifest, export_debug=True):
                 "and NOT promoted in this version", "candidates": cands})
     write_json(os.path.join(d, "manifest.json"), dict(manifest, info=res["info"], reason_codes={
         str(k): v for k, v in GROW_REASONS.items()}, flag_bits={GROW_REASONS[k]: v for k, v in FLAG_BITS.items()},
-        edge_causes=EDGE_CAUSE))
+        edge_causes=EDGE_CAUSE, growth_origin_codes=GROWTH_ORIGIN))
+    if res.get("reconciliation") is not None:
+        write_json(os.path.join(d, "reconciliation.json"), res["reconciliation"])
     if not export_debug:
         return d
     e = res["edges"]

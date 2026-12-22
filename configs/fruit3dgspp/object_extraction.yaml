@@ -61,6 +61,9 @@ semantic_field:
   text_pooling: logmeanexp
   min_views: 2
   min_margin: 0.05
+  # background sub-classes, scored on their own and folded into background (ground_floor: floor, ground,
+  # grass; sky_roof: sky, roof; prompts in config.py semantic_field.prompts). [] = four families only
+  background_subclasses: [ground_floor, sky_roof]
   reference:
     mode: none                 # set by semantic-fit --mode one-shot (registered_view) / zero-shot
     label_format: indexed_png
@@ -102,7 +105,7 @@ object_segmentation:
   min_object_gaussians: 30
 objects:
   ellipsoid: true
-  export_views: 4
+  export_views: 3                  # written only with --debug
 execution:
   seed: 42
   fail_on_camera_change: true

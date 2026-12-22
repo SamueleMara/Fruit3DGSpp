@@ -116,6 +116,36 @@ def variant_name(cfg):
     return base
 
 
+def open_field(run_dir, space_id, variant, geometry_hash=None, camera_hash=None):
+    """FieldView of an explicitly named stored variant: "full" (the direct lift, memory-mapped) or "pca<d>".
+
+    Unlike load_field_view this does not follow features.compression / query.field_variant: consumers that
+    select their own representation (graph feature cues, the visual debugger) name it here.
+    """
+    from fruit3dgspp.io import read_compressed_field, read_lifted_field
+    if variant in ("", "full"):
+        fld = read_lifted_field(run_dir, space_id, geometry_hash, camera_hash, mmap=True)
+        return FieldView(space_id, fld.valid, fld.support, fld.n_views, fld.dispersion, fld.meta,
+                         features=fld.features, best_view=fld.best_view)
+    model, Z, fld, meta = read_compressed_field(run_dir, space_id, variant, geometry_hash, camera_hash)
+    return FieldView(space_id, fld.valid, fld.support, fld.n_views, fld.dispersion, meta, model=model, latents=Z,
+                     best_view=fld.best_view)
+
+
+def stored_variants(run_dir, space_id):
+    """Sorted compressed variants (pca<d>) stored for a space (direct lifts only, not optimized.*)."""
+    import glob
+    import os
+    from fruit3dgspp.io import safe_space_dir
+    base = os.path.join(run_dir, "lifted", safe_space_dir(space_id) + ".pca")
+    out = []
+    for p in glob.glob(base + "*.npz"):
+        tail = p[len(base):-4]
+        if tail.isdigit():
+            out.append("pca" + tail)
+    return sorted(out, key=lambda v: int(v[3:]))
+
+
 def load_field_view(run_dir, space_id, geometry_hash, camera_hash, cfg, mmap=False):
     """FieldView of the configured variant (direct / optimised, full / PCA).
 

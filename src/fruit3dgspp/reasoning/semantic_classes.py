@@ -5,6 +5,9 @@ separate from the binary query of features.query and from the 3-class
 semantic debugger:
 
     class ids     background 0, target_fruit 1, leaf 2, wood 3 (CLASS_NAMES order)
+    sub-classes   optional extra prompt families (semantic_field.background_subclasses, e.g.
+                  ground_floor {floor, ground, grass}, sky_roof {sky, roof}) that are scored as
+                  classes of their own and then folded into background (see text_probabilities)
     prediction    -1 = UNKNOWN (a prediction status, never "background")
     annotation    255 = void / ignore in a reference label image (never background)
 
@@ -32,6 +35,15 @@ Evidence per Gaussian i with unit lifted feature f_i (frozen DINOv3 space):
       so a class absent from the reference keeps its text evidence (it is not
       globally absent) and with all four classes supported P = P_proto.
 
+  background sub-classes: a family k beyond the four classes (ground / floor,
+      sky / roof, ...) gets its own pooled score S_k and logit l_k = S_k / tau
+      in the same softmax, so a ground token is not forced to pick between a
+      diluted background pool and leaf / wood. Its mass then belongs to
+      background: P(background) = P_bg + sum_k P_k, which is the softmax of the
+      four-class logits with the background logit replaced by
+          l_bg' = log( exp(l_bg) + sum_k exp(l_k) ),
+      so every output stays four-class (S_bg' = tau * l_bg').
+
 All outputs are relative scores (softmax of similarities), not calibrated
 probabilities. Status (class_status): UNKNOWN when the Gaussian has no valid
 feature, fewer than min_views supporting views, or a top-2 probability margin
@@ -47,6 +59,35 @@ UNKNOWN = -1
 ANNOTATION_IGNORE = 255
 
 STATUS_NAMES = {0: "known", 1: "unsupported (no valid feature)", 2: "low view support", 3: "ambiguous (small margin)"}
+
+
+def family_names(prompt_families):
+    """Prompt family names in scoring order: the four CLASS_NAMES, then the background sub-classes.
+
+    A family that is not one of CLASS_NAMES is a background sub-class (module docstring); its
+    position follows the mapping's own order (the order of semantic_field.background_subclasses
+    when built by active_families).
+    """
+    return list(CLASS_NAMES) + [k for k in prompt_families if k not in CLASS_NAMES]
+
+
+def active_families(sf):
+    """The prompt families of a semantic_field config section: the four classes plus the listed sub-classes.
+
+    Args:
+        sf: the semantic_field section; sf["prompts"] holds the prompt lists of every family and
+            sf["background_subclasses"] (default none) names the extra families that are used, in order.
+    Returns:
+        {family: [prompt templates]}: CLASS_NAMES first, then the background sub-classes.
+    Raises:
+        ValueError: a listed sub-class has no prompts or is one of the four classes.
+    """
+    subs = list(sf.get("background_subclasses", []) or [])
+    bad = [k for k in subs if k in CLASS_NAMES or k not in sf["prompts"]]
+    if bad or len(set(subs)) != len(subs):
+        raise ValueError("semantic_field.background_subclasses {} must name distinct prompt families of "
+                         "semantic_field.prompts other than {}".format(subs, CLASS_NAMES))
+    return {k: list(sf["prompts"][k]) for k in list(CLASS_NAMES) + subs}
 
 
 def fruit_species(fruit_type):
@@ -86,10 +127,11 @@ def species_prompt_groups(prompt_families, fruit_type):
     exactly the single-species score.
     """
     species = fruit_species(fruit_type)
-    if set(prompt_families) != set(CLASS_NAMES):
-        raise ValueError("semantic_field.prompts must give prompts for exactly {}".format(CLASS_NAMES))
+    if not set(CLASS_NAMES) <= set(prompt_families):
+        raise ValueError("semantic_field.prompts must give prompts for {} (plus optional background "
+                         "sub-classes)".format(CLASS_NAMES))
     out = {}
-    for c in CLASS_NAMES:
+    for c in family_names(prompt_families):
         fam = list(prompt_families[c])
         # list order kept (prompt order is part of the semantic id payload)
         out[c] = [[p.replace("{fruit}", s) for p in fam] for s in species] if any("{fruit}" in p for p in fam) \
@@ -104,12 +146,12 @@ def fill_prompts(prompt_families, fruit_type):
     """Prompt families with "{fruit}" replaced by the species name(s): {class: [prompts]} (flat, each once).
 
     Several species (fruit_species) give every "{fruit}" template once per
-    species. Raises ValueError for a missing / generic species name or a family
-    that does not cover exactly the four classes.
+    species. Background sub-class families are kept (after the four classes).
+    Raises ValueError for a missing / generic species name or a missing class.
     """
     groups = species_prompt_groups(prompt_families, fruit_type)
     out = {}
-    for c in CLASS_NAMES:
+    for c in family_names(prompt_families):
         out[c] = []
         for g in groups[c]:
             out[c] += [p for p in g if p not in out[c]]
@@ -117,15 +159,18 @@ def fill_prompts(prompt_families, fruit_type):
 
 
 def family_index(prompt_families, fruit_type, prompts):
-    """{class: [[column indices into `prompts`] per group]} for text_probabilities (species-grouped)."""
+    """{family: [[column indices into `prompts`] per group]} for text_probabilities (species-grouped).
+
+    Background sub-class families are included (after the four classes).
+    """
     groups = species_prompt_groups(prompt_families, fruit_type)
-    return {c: [[prompts.index(p) for p in g] for g in groups[c]] for c in CLASS_NAMES}
+    return {c: [[prompts.index(p) for p in g] for g in groups[c]] for c in family_names(prompt_families)}
 
 
 def all_prompts(families):
-    """Every prompt in class order then list order (duplicates once)."""
+    """Every prompt in family order (family_names) then list order (duplicates once)."""
     out = []
-    for c in CLASS_NAMES:
+    for c in family_names(families):
         for p in families[c]:
             if p not in out:
                 out.append(p)
@@ -175,30 +220,84 @@ def softmax(z, axis=1):
     return np.where(ok & (s > 0), e / np.where(s > 0, s, 1.0), np.nan)
 
 
+def family_scores(cos, families_index, reduce="logmeanexp", tau_pool=0.05):
+    """(family names, pooled scores [n, F]) of every prompt family, background sub-classes included.
+
+    Args:
+        cos: [n, V] cosines with the prompt embeddings.
+        families_index: {family: [column indices of its prompts]}, or per family a list of index
+            lists (family_index: one group per species); grouped families are pooled within each
+            group and the best group (nearest species) is the family score, so a multi-species target
+            is not penalised for the species a token does not show.
+        reduce, tau_pool: pooling (pooled_scores).
+    Returns:
+        (names [F] in family_names order, S [n, F] float64).
+    """
+    names = family_names(families_index)
+    cols = []
+    for c in names:
+        idx = families_index[c]
+        if len(idx) and isinstance(idx[0], (list, tuple, np.ndarray)):
+            cols.append(np.max(pooled_scores(cos, [list(g) for g in idx], reduce, tau_pool), axis=1))
+        else:
+            cols.append(pooled_scores(cos, [idx], reduce, tau_pool)[:, 0])
+    return names, np.stack(cols, axis=1)
+
+
+def fold_background(logits_all):
+    """Four-class logits [n, 4] from per-family logits [n, F] (CLASS_NAMES first, then sub-classes).
+
+    The background logit becomes log(exp(l_bg) + sum_k exp(l_k)) over the background sub-classes
+    k, so softmax of the result equals the per-family softmax with the sub-classes' mass added to
+    background (module docstring). With F = 4 the logits are returned unchanged.
+    """
+    L = np.asarray(logits_all, dtype=np.float64)
+    n4 = len(CLASS_NAMES)
+    if L.shape[1] == n4:
+        return L
+    out = L[:, :n4].copy()
+    b = CLASS_IDS["background"]
+    with np.errstate(invalid="ignore"):              # NaN rows (no valid feature) stay NaN
+        out[:, b] = np.logaddexp.reduce(np.concatenate([L[:, b:b + 1], L[:, n4:]], axis=1), axis=1)
+    return out
+
+
 def text_probabilities(cos, families_index, tau, reduce="logmeanexp", tau_pool=0.0):
     """(scores S [n, 4], logits [n, 4], P_text [n, 4]) from prompt cosines.
 
     Args:
         cos: [n, V] cosines with the prompt embeddings.
-        families_index: {class name: [column indices of its prompts]}, or per
-            class a list of index lists (family_index: one group per species);
-            grouped classes are pooled within each group and the best group
-            (nearest species) is the class score, so a multi-species target is
-            not penalised for the species a token does not show.
+        families_index: {family: [column indices of its prompts]} (or per family index lists per
+            species group, see family_scores); families beyond CLASS_NAMES are background sub-classes
+            scored in the same softmax and folded into background (fold_background).
         tau: softmax temperature (> 0).
         tau_pool: pooling temperature; 0 = tau.
+    Returns:
+        four-class S (= tau * logits; the background column is the folded score), logits and P_text.
     """
     tp = tau_pool or tau
-    cols = []
-    for c in CLASS_NAMES:
-        idx = families_index[c]
-        if len(idx) and isinstance(idx[0], (list, tuple, np.ndarray)):
-            cols.append(np.max(pooled_scores(cos, [list(g) for g in idx], reduce, tp), axis=1))
-        else:
-            cols.append(pooled_scores(cos, [idx], reduce, tp)[:, 0])
-    S = np.stack(cols, axis=1)
-    logits = S / tau
+    _, S_all = family_scores(cos, families_index, reduce, tp)
+    logits = fold_background(S_all / tau)
+    S = S_all[:, :len(CLASS_NAMES)].copy()            # without sub-classes: exactly the pooled scores
+    b = CLASS_IDS["background"]
+    S[:, b] = logits[:, b] * tau if S_all.shape[1] > len(CLASS_NAMES) else S[:, b]
     return S, logits, softmax(logits)
+
+
+def background_subclass_winners(cos, families_index, tau, reduce="logmeanexp", tau_pool=0.0):
+    """{family: count} of rows whose most probable prompt family is each background family (diagnostic).
+
+    Counts every valid row by its per-family argmax restricted to background and its sub-classes
+    (rows where another class wins are not counted); shows how much of the background mass each
+    sub-class carries. Empty dict without sub-classes.
+    """
+    names, S_all = family_scores(cos, families_index, reduce, tau_pool or tau)
+    if len(names) == len(CLASS_NAMES):
+        return {}
+    ok = np.all(np.isfinite(S_all), axis=1)
+    top = np.argmax(np.where(ok[:, None], S_all, -np.inf), axis=1)[ok]
+    bg = [CLASS_IDS["background"]] + list(range(len(CLASS_NAMES), len(names)))
+    return {names[k]: int((top == k).sum()) for k in bg}
 
 
 def fuse_prototypes(p_text, s_proto, tau_proto):
