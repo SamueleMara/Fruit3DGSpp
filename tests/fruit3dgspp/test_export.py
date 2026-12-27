@@ -51,33 +51,35 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             write_gaussian_subsets(self.ply, self.tmp, [("bad.ply", fruit[:10])])
 
-    def test_instance_ply_members_ids_and_colours(self):
-        """SYNTHETIC SH checkpoint: members only, int32 ids, one colour per instance, flat SH colour."""
-        from fruit3dgspp.export import SH_C0, write_instance_ply
-        n = 12
-        dt = [(c, "f4") for c in ("x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "f_rest_0", "f_rest_1", "opacity")]
-        v = np.zeros(n, dtype=dt)
-        v["x"] = np.arange(n)
-        v["f_rest_0"], v["f_rest_1"], v["opacity"] = 0.3, -0.2, 0.7
-        ply = os.path.join(self.tmp, "sh.ply")
-        PlyData([PlyElement.describe(v, "vertex")]).write(ply)
-        ids = np.array([-1, 0, 0, 3, -1, 3, 3, 7, -1, -1, 0, 7])
-        r = write_instance_ply(ply, os.path.join(self.tmp, "fruit_instances.ply"), ids)
-        got = PlyData.read(r["path"]).elements[0].data
-        self.assertEqual((r["gaussians"], r["instances"]), (8, 3))
+    def test_instance_id_on_subsets_and_in_place(self):
+        """SYNTHETIC: only instance_id is appended; original properties unchanged."""
+        from fruit3dgspp.export import add_fields_to_ply, instance_fields, write_gaussian_subsets
+        n = len(self.labels)
+        ids = np.where(self.labels >= 0, self.labels * 2 + 1, -1)              # instances 1 and 3, -1 bg
+        f = instance_fields(ids)
+        self.assertEqual([k for k, _ in f], ["instance_id"])
+        src = PlyData.read(self.ply).elements[0].data
+        sel = self.labels >= 0
+        r = write_gaussian_subsets(self.ply, self.tmp, [("fruit_only.ply", sel)], fields=f)
+        got = PlyData.read(r["fruit_only.ply"]["path"]).elements[0].data
+        self.assertEqual(got.dtype.names, src.dtype.names + ("instance_id",))   # one appended property
+        for name in src.dtype.names:                                             # original records kept
+            np.testing.assert_array_equal(got[name], src[name][sel])
         self.assertEqual(got["instance_id"].dtype, np.int32)
-        np.testing.assert_array_equal(got["instance_id"], ids[ids >= 0])            # checkpoint order kept
-        np.testing.assert_array_equal(got["x"], v["x"][ids >= 0])
-        np.testing.assert_array_equal(got["opacity"], v["opacity"][ids >= 0])       # geometry unchanged
-        rgb = np.stack([got["red"], got["green"], got["blue"]], 1).astype(int)
-        per = {k: {tuple(c) for c in rgb[got["instance_id"] == k]} for k in (0, 3, 7)}
-        self.assertTrue(all(len(s) == 1 for s in per.values()))                     # one colour per instance
-        self.assertEqual(len(set().union(*per.values())), 3)                        # distinct instances
-        shown = 0.5 + SH_C0 * np.stack([got["f_dc_{}".format(c)] for c in range(3)], 1)
-        np.testing.assert_allclose(shown * 255.0, rgb, atol=1e-3)                    # 3DGS shows the same colour
-        self.assertTrue((got["f_rest_0"] == 0).all() and (got["f_rest_1"] == 0).all())
+        np.testing.assert_array_equal(got["instance_id"], ids[sel])
+        # in place: a wrong row count writes nothing; a rerun overwrites the field instead of duplicating it
+        cp = os.path.join(self.tmp, "copy.ply")
+        shutil.copy(self.ply, cp)
         with self.assertRaises(ValueError):
-            write_instance_ply(ply, os.path.join(self.tmp, "bad.ply"), ids[:5])
+            add_fields_to_ply(cp, [(k, a[:10]) for k, a in f])
+        np.testing.assert_array_equal(PlyData.read(cp).elements[0].data, src)
+        self.assertEqual(add_fields_to_ply(cp, f), n)
+        self.assertEqual(add_fields_to_ply(cp, f), n)
+        back = PlyData.read(cp).elements[0].data
+        self.assertEqual(back.dtype.names, src.dtype.names + ("instance_id",))
+        np.testing.assert_array_equal(back["instance_id"], ids)
+        add_fields_to_ply(cp, [], drop=("instance_id",))                         # drop removes a property
+        np.testing.assert_array_equal(PlyData.read(cp).elements[0].data, src)
 
     def test_full_scene_kept_in_order_with_ids_and_boxes(self):
         from fruit3dgspp.export import instance_records, write_instances_json, write_labeled_plys

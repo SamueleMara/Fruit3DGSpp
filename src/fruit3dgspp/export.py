@@ -24,8 +24,13 @@ from fruit3dgspp.io import write_json
 
 
 def _append_fields(vertices, fields):
-    """New structured array = vertices + extra (name, array) fields."""
-    dt = vertices.dtype.descr + [(name, arr.dtype.str) for name, arr in fields]
+    """New structured array = vertices + extra (name, array) fields.
+
+    The dtype is rebuilt from the field names, so a column-selected view (whose dtype keeps padding
+    offsets) yields a packed record that plyfile can describe.
+    """
+    dt = [(name, vertices.dtype[name].str) for name in vertices.dtype.names] + \
+        [(name, arr.dtype.str) for name, arr in fields]
     out = np.empty(len(vertices), dtype=dt)
     for name in vertices.dtype.names:
         out[name] = vertices[name]
@@ -202,17 +207,19 @@ def write_object_plys(checkpoint_ply, out_dir, fields, object_ids):
     return p_scene, paths
 
 
-def write_gaussian_subsets(checkpoint_ply, out_dir, subsets):
+def write_gaussian_subsets(checkpoint_ply, out_dir, subsets, fields=()):
     """Light, viewer-ready 3DGS PLYs of Gaussian subsets of the frozen checkpoint.
 
     Each file holds the checkpoint's own vertex records of the selected Gaussians, in checkpoint order, with
-    exactly the original 3DGS properties (position, normals, SH, opacity, scale, rotation) and nothing
-    appended, so any 3DGS viewer loads it like the trained model. The checkpoint is read once.
+    the original 3DGS properties (position, normals, SH, opacity, scale, rotation) unchanged, so any 3DGS
+    viewer loads it like the trained model, followed by the optional `fields` (none by default). The
+    checkpoint is read once.
 
     Args:
         checkpoint_ply: frozen checkpoint PLY (never modified).
         out_dir: destination folder.
         subsets: list of (file name, [N] bool mask).
+        fields: optional list of (name, [N] array) appended to every file (rows of the subset).
 
     Returns:
         {file name: {"path", "gaussians", "bytes"}}.
@@ -221,64 +228,57 @@ def write_gaussian_subsets(checkpoint_ply, out_dir, subsets):
     v = PlyData.read(checkpoint_ply).elements[0].data
     os.makedirs(out_dir, exist_ok=True)
     out = {}
+    for fname, a in fields:
+        if len(a) != len(v):
+            raise ValueError("field {} has {} rows, checkpoint has {} Gaussians".format(fname, len(a), len(v)))
+    full = _append_fields(v, list(fields)) if fields else v
     for name, mask in subsets:
         mask = np.asarray(mask, bool)
         if len(mask) != len(v):
             raise ValueError("{}: mask has {} rows, checkpoint has {} Gaussians".format(name, len(mask), len(v)))
         p = os.path.join(out_dir, name)
-        PlyData([PlyElement.describe(v[mask], "vertex")]).write(p)
+        PlyData([PlyElement.describe(full[mask], "vertex")]).write(p)
         out[name] = {"path": os.path.abspath(p), "gaussians": int(mask.sum()), "bytes": os.path.getsize(p)}
     return out
 
 
-SH_C0 = 0.28209479177387814      # degree-0 real spherical harmonic: rendered colour = 0.5 + SH_C0 * f_dc
-
-
-def write_instance_ply(checkpoint_ply, path, instance_ids):
-    """Viewer-ready PLY of the object members, coloured by fruit instance.
-
-    One vertex per Gaussian with instance_id >= 0, in checkpoint order, holding the checkpoint's own
-    geometry (position, opacity, scale, rotation) plus:
-      instance_id  int32, the object id of the extraction (same ids as scene_labeled.ply / objects.json);
-      red / green / blue  uchar, one distinct colour per instance (visualization.label_colors, golden-ratio
-          hues), read by point-cloud viewers (CloudCompare, MeshLab) as the vertex colour;
-    and, when the checkpoint has SH colour (f_dc_*), the degree-0 SH set to the same colour and every
-    higher-order coefficient (f_rest_*) set to 0, so a 3DGS viewer renders each fruit in its flat instance
-    colour, independent of the viewing direction. The appearance is therefore NOT the trained one (use
-    fruit_only.ply or fruits/fruit_<k>.ply for that); the geometry is unchanged.
+def instance_fields(instance_ids):
+    """Per-Gaussian instance fields appended to the extraction PLYs (scene, subsets, per-fruit files).
 
     Args:
-        checkpoint_ply: frozen checkpoint PLY (never modified).
-        path: output file.
-        instance_ids: [N] int object id per checkpoint Gaussian (-1 = not an object member).
+        instance_ids: [N] int object id per Gaussian (-1 = in no object).
 
     Returns:
-        {"path", "gaussians", "instances", "bytes"}.
+        [("instance_id", [N] int32)]: the object ids of objects.json. Viewers colour Gaussians by this
+        scalar field; no colour property is written and the 3DGS appearance (SH) is not touched.
+    """
+    return [("instance_id", np.asarray(instance_ids, np.int64).astype(np.int32))]
+
+
+def add_fields_to_ply(path, fields, drop=()):
+    """Append (or overwrite same-named) per-vertex fields of an existing PLY in place.
+
+    Args:
+        path: PLY with one vertex element.
+        fields: list of (name, [n] array), n = the file's vertex count.
+        drop: property names removed from the file (absent names are ignored).
+
+    Returns:
+        the number of vertices. The file is written to a temporary name and then renamed over the original,
+        so an interrupted write never leaves a truncated PLY.
     """
     from plyfile import PlyData, PlyElement
-    from fruit3dgspp.visualization import label_colors
-    v = PlyData.read(checkpoint_ply).elements[0].data
-    ids = np.asarray(instance_ids, np.int64)
-    if len(ids) != len(v):
-        raise ValueError("instance_ids has {} rows, checkpoint has {} Gaussians".format(len(ids), len(v)))
-    member = ids >= 0
-    sel = ids[member]
-    rgb = label_colors(int(sel.max()) + 1 if sel.size else 0)[sel] if sel.size else np.zeros((0, 3), np.uint8)
-    names = [n for n in v.dtype.names if n not in ("red", "green", "blue", "instance_id")]
-    sub = v[member][names]
-    out = _append_fields(sub, [("instance_id", sel.astype(np.int32)), ("red", rgb[:, 0]),
-                               ("green", rgb[:, 1]), ("blue", rgb[:, 2])])
-    if all("f_dc_{}".format(c) in names for c in range(3)):
-        # invert the renderer's colour = 0.5 + SH_C0 * f_dc (gaussian_renderer / utils.sh_utils.SH2RGB)
-        for c in range(3):
-            out["f_dc_{}".format(c)] = (rgb[:, c].astype(np.float32) / 255.0 - 0.5) / SH_C0
-        for n in names:
-            if n.startswith("f_rest_"):
-                out[n] = 0.0
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    PlyData([PlyElement.describe(out, "vertex")]).write(path)
-    return {"path": os.path.abspath(path), "gaussians": int(member.sum()), "instances": int(np.unique(sel).size),
-            "bytes": os.path.getsize(path)}
+    v = PlyData.read(path).elements[0].data
+    for name, a in fields:
+        if len(a) != len(v):
+            raise ValueError("{}: field {} has {} rows, the file has {} vertices".format(path, name, len(a), len(v)))
+    gone = {name for name, _ in fields} | set(drop)
+    keep = [n for n in v.dtype.names if n not in gone]
+    out = _append_fields(v[keep], fields)
+    tmp = path + ".tmp"
+    PlyData([PlyElement.describe(out, "vertex")]).write(tmp)
+    os.replace(tmp, path)
+    return len(v)
 
 
 def write_edge_ply(path, points, i, j, edge_fields, point_fields=()):

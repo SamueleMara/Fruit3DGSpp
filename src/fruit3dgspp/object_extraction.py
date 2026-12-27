@@ -25,8 +25,7 @@ object-extract -> <out>/objects/<object_id>/
     scene_labeled.ply  every Gaussian with its original attributes + class,
         status, unresolved reason, instance id, membership, probabilities
     fruits/fruit_<k>.ply  original-attribute Gaussians of each object
-    fruit_instances.ply  object members only: instance_id (int32) and one colour per instance, as
-        red/green/blue and as flat SH colour (visualisation; the trained appearance is replaced)
+    fruit_only.ply / foreground_only.ply  light 3DGS exports (original properties, then instance_id)
     objects.json       per object: Gaussian ids, observed centroid, observed-surface
         OBB, fitted shape (model, centre, axes, uncertainty, coverage, free-space
         check) and the INFERRED-shape box kept separate, visibility per camera,
@@ -812,6 +811,42 @@ def scorer_from_record(out, cfg, srec):
     return Scorer(T, fam, float(srec["tau"]), {"text_pooling": srec["text_pooling"], "pooling_temperature": pool_t})
 
 
+def light_subset_masks(semantic_class):
+    """The light 3DGS exports of an extraction: [(file name, [N] bool mask)] from its final classes.
+
+    fruit_only.ply = target_fruit (object members carry target_fruit, plus unassigned known fruit);
+    foreground_only.ply = target_fruit, leaf or wood. Unknown (-1) and background Gaussians are in neither.
+    """
+    c = np.asarray(semantic_class)
+    fg_ids = [SC.CLASS_IDS[k] for k in ("target_fruit", "leaf", "wood")]
+    return [("fruit_only.ply", c == SC.TARGET), ("foreground_only.ply", np.isin(c, fg_ids))]
+
+
+def add_instance_fields_to_outputs(odir):
+    """Write instance_id into fruit_only.ply and foreground_only.ply of an existing extraction, in place.
+
+    For folders made before the extraction wrote the field into these light exports (scene_labeled.ply and
+    fruits/fruit_<k>.ply always carried it). Reads <odir>/object_labels.npz (instance_id, semantic_class),
+    checks each file's vertex count against its light_subset_masks definition before anything is written,
+    and appends export.instance_fields, the field a new extraction writes. Missing files are skipped; no
+    other property changes.
+
+    Returns:
+        {file name: vertex count} of the updated files.
+    """
+    from plyfile import PlyData
+    from fruit3dgspp.export import add_fields_to_ply, instance_fields
+    lab = np.load(os.path.join(odir, "object_labels.npz"))
+    f_all = instance_fields(lab["instance_id"])
+    jobs = [(os.path.join(odir, name), m) for name, m in light_subset_masks(lab["semantic_class"])
+            if os.path.isfile(os.path.join(odir, name))]
+    for p, m in jobs:                                 # validate everything before the first write
+        n = PlyData.read(p).elements[0].count
+        if n != int(m.sum()):
+            raise ValueError("{} has {} vertices, its definition selects {}".format(p, n, int(m.sum())))
+    return {os.path.basename(p): add_fields_to_ply(p, [(k, a[m]) for k, a in f_all]) for p, m in jobs}
+
+
 def _semantic_ply(path, gaussians, cls, P, status, sf):
     """Gaussian centres coloured by class (unknown colour for -1) with probabilities and status."""
     from plyfile import PlyData, PlyElement
@@ -865,7 +900,7 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
     resume: a finished extraction with the same input digest is reused as it is (nothing recomputed).
     """
     from fruit3dgspp import pipeline as P
-    from fruit3dgspp.export import write_edge_ply, write_gaussian_subsets, write_instance_ply, write_object_plys
+    from fruit3dgspp.export import instance_fields, write_edge_ply, write_gaussian_subsets, write_object_plys
     from fruit3dgspp.features.encoders import VISUAL_SPACE_ID, space_scale
     from fruit3dgspp.features.field_access import load_field_view
     from fruit3dgspp.features.lifting import default_pipe
@@ -1026,25 +1061,17 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
         membership = np.where(inst >= 0, np.where(valid, 1, 2), 0).astype(np.int8)
         ply, _ = checkpoint_ply_path(geometry, cfg["geometry"]["iteration"])
         os.makedirs(odir, exist_ok=True)
+        inst_f = instance_fields(inst)                # instance_id, in every PLY of the extraction
         fields = [("semantic_class", labels_sem.astype(np.int8)), ("semantic_status", sem["status"].astype(np.int8)),
-                  ("unresolved_reason", reason.astype(np.int8)), ("instance_id", inst.astype(np.int32)),
-                  ("membership", membership)] + \
+                  ("unresolved_reason", reason.astype(np.int8))] + inst_f + [("membership", membership)] + \
                  [("p_" + c, np.nan_to_num(Pf[:, k], nan=-1.0).astype(np.float32)) for k, c in enumerate(SC.CLASS_NAMES)]
         log("[object-extract] writing outputs to {}".format(odir))
         p_scene, p_fruits = write_object_plys(ply, odir, fields, inst)
-        # default light 3DGS exports (original attributes only) from the extraction's final classes; object
-        # members carry target_fruit; unknown (-1) and background Gaussians are in neither file
-        fg_ids = [SC.CLASS_IDS[c] for c in ("target_fruit", "leaf", "wood")]
-        subsets = write_gaussian_subsets(ply, odir, [("fruit_only.ply", labels_sem == SC.TARGET),
-                                                     ("foreground_only.ply", np.isin(labels_sem, fg_ids))])
+        # default light 3DGS exports from the extraction's final classes (original attributes + instance_id)
+        subsets = write_gaussian_subsets(ply, odir, light_subset_masks(labels_sem), fields=inst_f)
         for name, r in subsets.items():
             log("[object-extract] {}: {} of {} Gaussians, {:.1f} MB".format(r["path"], r["gaussians"], N,
                                                                              r["bytes"] / 2 ** 20))
-        # object members coloured by instance (visualisation; appearance replaced, geometry unchanged)
-        subsets["fruit_instances.ply"] = write_instance_ply(ply, os.path.join(odir, "fruit_instances.ply"), inst)
-        log("[object-extract] {}: {} Gaussians of {} instances, {:.1f} MB".format(
-            subsets["fruit_instances.ply"]["path"], subsets["fruit_instances.ply"]["gaussians"],
-            subsets["fruit_instances.ply"]["instances"], subsets["fruit_instances.ply"]["bytes"] / 2 ** 20))
         np.savez(os.path.join(odir, "object_labels.npz"), instance_id=inst, semantic_class=labels_sem,
                  unresolved_reason=reason, membership=membership, fragment=fragment.astype(np.int32),
                  edge_status=status, edge_affinity=w.astype(np.float16))   # edges: graph/surface_graph.npz order
@@ -1105,10 +1132,9 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                        "fruit_only.ply": "final semantic_class == target_fruit (object members + unassigned "
                                          "known fruit)",
                        "foreground_only.ply": "final semantic_class in {target_fruit, leaf, wood}",
-                       "fruit_instances.ply": "object members (instance_id >= 0) with int32 instance_id and one "
-                                              "colour per instance (red/green/blue; SH DC set to it, f_rest 0)",
-                       "format": "fruit_only / foreground_only: checkpoint 3DGS vertex records, original "
-                                 "properties only, checkpoint order; background and unknown (-1) excluded"}),
+                       "format": "checkpoint 3DGS vertex records (original properties unchanged), checkpoint "
+                                 "order, then instance_id (int32, -1 = in no object); background and unknown (-1) "
+                                 "excluded"}),
                    "membership_codes": MEMBERSHIP, "unresolved_codes": codes,
                    "edge_status_codes": OG.STATUS,
                    "note": "objects are subsets of the original Gaussians (observed surfaces); fitted shapes are "
