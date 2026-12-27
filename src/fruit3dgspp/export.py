@@ -231,6 +231,56 @@ def write_gaussian_subsets(checkpoint_ply, out_dir, subsets):
     return out
 
 
+SH_C0 = 0.28209479177387814      # degree-0 real spherical harmonic: rendered colour = 0.5 + SH_C0 * f_dc
+
+
+def write_instance_ply(checkpoint_ply, path, instance_ids):
+    """Viewer-ready PLY of the object members, coloured by fruit instance.
+
+    One vertex per Gaussian with instance_id >= 0, in checkpoint order, holding the checkpoint's own
+    geometry (position, opacity, scale, rotation) plus:
+      instance_id  int32, the object id of the extraction (same ids as scene_labeled.ply / objects.json);
+      red / green / blue  uchar, one distinct colour per instance (visualization.label_colors, golden-ratio
+          hues), read by point-cloud viewers (CloudCompare, MeshLab) as the vertex colour;
+    and, when the checkpoint has SH colour (f_dc_*), the degree-0 SH set to the same colour and every
+    higher-order coefficient (f_rest_*) set to 0, so a 3DGS viewer renders each fruit in its flat instance
+    colour, independent of the viewing direction. The appearance is therefore NOT the trained one (use
+    fruit_only.ply or fruits/fruit_<k>.ply for that); the geometry is unchanged.
+
+    Args:
+        checkpoint_ply: frozen checkpoint PLY (never modified).
+        path: output file.
+        instance_ids: [N] int object id per checkpoint Gaussian (-1 = not an object member).
+
+    Returns:
+        {"path", "gaussians", "instances", "bytes"}.
+    """
+    from plyfile import PlyData, PlyElement
+    from fruit3dgspp.visualization import label_colors
+    v = PlyData.read(checkpoint_ply).elements[0].data
+    ids = np.asarray(instance_ids, np.int64)
+    if len(ids) != len(v):
+        raise ValueError("instance_ids has {} rows, checkpoint has {} Gaussians".format(len(ids), len(v)))
+    member = ids >= 0
+    sel = ids[member]
+    rgb = label_colors(int(sel.max()) + 1 if sel.size else 0)[sel] if sel.size else np.zeros((0, 3), np.uint8)
+    names = [n for n in v.dtype.names if n not in ("red", "green", "blue", "instance_id")]
+    sub = v[member][names]
+    out = _append_fields(sub, [("instance_id", sel.astype(np.int32)), ("red", rgb[:, 0]),
+                               ("green", rgb[:, 1]), ("blue", rgb[:, 2])])
+    if all("f_dc_{}".format(c) in names for c in range(3)):
+        # invert the renderer's colour = 0.5 + SH_C0 * f_dc (gaussian_renderer / utils.sh_utils.SH2RGB)
+        for c in range(3):
+            out["f_dc_{}".format(c)] = (rgb[:, c].astype(np.float32) / 255.0 - 0.5) / SH_C0
+        for n in names:
+            if n.startswith("f_rest_"):
+                out[n] = 0.0
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    PlyData([PlyElement.describe(out, "vertex")]).write(path)
+    return {"path": os.path.abspath(path), "gaussians": int(member.sum()), "instances": int(np.unique(sel).size),
+            "bytes": os.path.getsize(path)}
+
+
 def write_edge_ply(path, points, i, j, edge_fields, point_fields=()):
     """Debug graph: vertices (centres) + edges (vertex1, vertex2, per-edge fields), readable as a line set."""
     from plyfile import PlyData, PlyElement

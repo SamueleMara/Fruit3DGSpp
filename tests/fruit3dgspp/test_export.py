@@ -51,6 +51,34 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             write_gaussian_subsets(self.ply, self.tmp, [("bad.ply", fruit[:10])])
 
+    def test_instance_ply_members_ids_and_colours(self):
+        """SYNTHETIC SH checkpoint: members only, int32 ids, one colour per instance, flat SH colour."""
+        from fruit3dgspp.export import SH_C0, write_instance_ply
+        n = 12
+        dt = [(c, "f4") for c in ("x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "f_rest_0", "f_rest_1", "opacity")]
+        v = np.zeros(n, dtype=dt)
+        v["x"] = np.arange(n)
+        v["f_rest_0"], v["f_rest_1"], v["opacity"] = 0.3, -0.2, 0.7
+        ply = os.path.join(self.tmp, "sh.ply")
+        PlyData([PlyElement.describe(v, "vertex")]).write(ply)
+        ids = np.array([-1, 0, 0, 3, -1, 3, 3, 7, -1, -1, 0, 7])
+        r = write_instance_ply(ply, os.path.join(self.tmp, "fruit_instances.ply"), ids)
+        got = PlyData.read(r["path"]).elements[0].data
+        self.assertEqual((r["gaussians"], r["instances"]), (8, 3))
+        self.assertEqual(got["instance_id"].dtype, np.int32)
+        np.testing.assert_array_equal(got["instance_id"], ids[ids >= 0])            # checkpoint order kept
+        np.testing.assert_array_equal(got["x"], v["x"][ids >= 0])
+        np.testing.assert_array_equal(got["opacity"], v["opacity"][ids >= 0])       # geometry unchanged
+        rgb = np.stack([got["red"], got["green"], got["blue"]], 1).astype(int)
+        per = {k: {tuple(c) for c in rgb[got["instance_id"] == k]} for k in (0, 3, 7)}
+        self.assertTrue(all(len(s) == 1 for s in per.values()))                     # one colour per instance
+        self.assertEqual(len(set().union(*per.values())), 3)                        # distinct instances
+        shown = 0.5 + SH_C0 * np.stack([got["f_dc_{}".format(c)] for c in range(3)], 1)
+        np.testing.assert_allclose(shown * 255.0, rgb, atol=1e-3)                    # 3DGS shows the same colour
+        self.assertTrue((got["f_rest_0"] == 0).all() and (got["f_rest_1"] == 0).all())
+        with self.assertRaises(ValueError):
+            write_instance_ply(ply, os.path.join(self.tmp, "bad.ply"), ids[:5])
+
     def test_full_scene_kept_in_order_with_ids_and_boxes(self):
         from fruit3dgspp.export import instance_records, write_instances_json, write_labeled_plys
         n = len(self.means)

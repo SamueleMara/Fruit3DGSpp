@@ -25,6 +25,8 @@ object-extract -> <out>/objects/<object_id>/
     scene_labeled.ply  every Gaussian with its original attributes + class,
         status, unresolved reason, instance id, membership, probabilities
     fruits/fruit_<k>.ply  original-attribute Gaussians of each object
+    fruit_instances.ply  object members only: instance_id (int32) and one colour per instance, as
+        red/green/blue and as flat SH colour (visualisation; the trained appearance is replaced)
     objects.json       per object: Gaussian ids, observed centroid, observed-surface
         OBB, fitted shape (model, centre, axes, uncertainty, coverage, free-space
         check) and the INFERRED-shape box kept separate, visibility per camera,
@@ -863,7 +865,7 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
     resume: a finished extraction with the same input digest is reused as it is (nothing recomputed).
     """
     from fruit3dgspp import pipeline as P
-    from fruit3dgspp.export import write_edge_ply, write_gaussian_subsets, write_object_plys
+    from fruit3dgspp.export import write_edge_ply, write_gaussian_subsets, write_instance_ply, write_object_plys
     from fruit3dgspp.features.encoders import VISUAL_SPACE_ID, space_scale
     from fruit3dgspp.features.field_access import load_field_view
     from fruit3dgspp.features.lifting import default_pipe
@@ -1038,6 +1040,11 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
         for name, r in subsets.items():
             log("[object-extract] {}: {} of {} Gaussians, {:.1f} MB".format(r["path"], r["gaussians"], N,
                                                                              r["bytes"] / 2 ** 20))
+        # object members coloured by instance (visualisation; appearance replaced, geometry unchanged)
+        subsets["fruit_instances.ply"] = write_instance_ply(ply, os.path.join(odir, "fruit_instances.ply"), inst)
+        log("[object-extract] {}: {} Gaussians of {} instances, {:.1f} MB".format(
+            subsets["fruit_instances.ply"]["path"], subsets["fruit_instances.ply"]["gaussians"],
+            subsets["fruit_instances.ply"]["instances"], subsets["fruit_instances.ply"]["bytes"] / 2 ** 20))
         np.savez(os.path.join(odir, "object_labels.npz"), instance_id=inst, semantic_class=labels_sem,
                  unresolved_reason=reason, membership=membership, fragment=fragment.astype(np.int32),
                  edge_status=status, edge_affinity=w.astype(np.float16))   # edges: graph/surface_graph.npz order
@@ -1098,8 +1105,10 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                        "fruit_only.ply": "final semantic_class == target_fruit (object members + unassigned "
                                          "known fruit)",
                        "foreground_only.ply": "final semantic_class in {target_fruit, leaf, wood}",
-                       "format": "checkpoint 3DGS vertex records, original properties only, checkpoint order; "
-                                 "background and unknown (-1) excluded"}),
+                       "fruit_instances.ply": "object members (instance_id >= 0) with int32 instance_id and one "
+                                              "colour per instance (red/green/blue; SH DC set to it, f_rest 0)",
+                       "format": "fruit_only / foreground_only: checkpoint 3DGS vertex records, original "
+                                 "properties only, checkpoint order; background and unknown (-1) excluded"}),
                    "membership_codes": MEMBERSHIP, "unresolved_codes": codes,
                    "edge_status_codes": OG.STATUS,
                    "note": "objects are subsets of the original Gaussians (observed surfaces); fitted shapes are "
