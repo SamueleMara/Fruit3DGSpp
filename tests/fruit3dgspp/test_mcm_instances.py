@@ -272,6 +272,19 @@ class VotingTests(unittest.TestCase):
         self.assertTrue(np.all(reason[10:] == 3) and np.all(reason[:10] == 0))
         self.assertTrue(np.all(cls[:10] == 2))                         # the four-class result is kept
 
+    def test_vote_keys_do_not_overflow_int32(self):
+        """(Gaussian, cluster, view) keys reach N * C * V > 2^31 (tree01: 3.1 M x 11 k x 344); the region table's
+        int32 CSR indices must not wrap. Here 20 k Gaussians x 150 k cluster ids x 2 views ~ 6e9."""
+        N, k = 20000, 150000
+        hi = np.arange(N - 50, N)                                      # high Gaussian ids, one region per view
+        table, Z, VIS, mc, sc = self._table([[(hi, 1)], [(hi, 1)]], N, 2)
+        self.assertEqual(table.F.indices.dtype, np.int32)              # the case that wrapped
+        votes = MI.vote(table, Z, VIS, np.array([k, k]), np.zeros(2, bool), mc)
+        self.assertTrue(np.all(votes["winner"][hi] == k))
+        self.assertTrue(np.all(votes["support_views"][hi] == 2))
+        self.assertTrue(np.allclose(votes["cluster_mass"][hi], 2.0))
+        self.assertTrue(np.all(votes["winner"][:N - 50] == -1) and np.all(votes["cluster_mass"][:N - 50] == 0))
+
     def test_unknown_mass_cannot_inflate_and_no_candidates(self):
         N = 60
         spec = [[(np.arange(N), 1)], [(np.arange(N), 1)]] + [[(np.arange(N), -1)]] * 5   # 5 views of unknown

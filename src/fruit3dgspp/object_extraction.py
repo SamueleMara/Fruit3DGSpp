@@ -222,13 +222,20 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None, resume=Fal
     from fruit3dgspp.provenance import reconstruction_views, view_roles
     sf = cfg["semantic_field"]
     ref = sf["reference"]
+    from fruit3dgspp.reasoning import threshold_detection as TD
     families = SC.fill_prompts(SC.active_families(sf), sf["fruit_type"])
-    prompts = SC.all_prompts(families)
+    prompts = TD.scoring_prompts(sf)          # class families (+ the foreground family with decision "threshold")
+    thresholded = sf["decision"] == "threshold"
+    fg_prompts = TD.fill_foreground_prompts(sf["detection"]["foreground_prompts"], sf["fruit_type"]) \
+        if thresholded else []
     # the scored field may be a finer (tiled, ".local<s>") sampling of the same frozen token space; the text
     # vectors are scale-free, so they are always read from the base (global) space id
     text_space = language_space_id(cfg["features"]["language_patch_source"])
     space = language_space_id(cfg["features"]["language_patch_source"], sf["feature_scale"])
-    if ref["mode"] != "none" and space != VISUAL_SPACE_ID:
+    # prototypes / head score the reference image's global tokens: the field must be that space itself; the
+    # reference fruit source fits on the lifted field, so any sampling (scale) of the backbone space will do
+    ref_space = space_scale(space)[0] if thresholded and sf["detection"]["fruit_source"] == "reference" else space
+    if ref["mode"] != "none" and ref_space != VISUAL_SPACE_ID:
         raise ValueError("a reference needs features.language_patch_source backbone: text, prototypes and the head "
                          "must score the same frozen token space")
     log = P.make_logger(out, "semantic_fit")
@@ -245,6 +252,9 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None, resume=Fal
         T = np.asarray(text.vectors, np.float32)[sel]
         fam = SC.family_index(SC.active_families(sf), sf["fruit_type"], prompts)   # species-grouped target
         refd = read_reference(cfg) if ref["mode"] != "none" else None     # declared exception, before the audit
+        if thresholded and sf["detection"]["fruit_source"] == "reference" and ref["mode"] != "registered_view":
+            raise ValueError("detection.fruit_source reference needs one labelled registered view: semantic-fit "
+                             "--mode one-shot --reference-image I --reference-label L --reference-source S")
         with P._audit(cfg) as hits:
             scene, gaussians, cams, g_hash, c_hash = P._load_geometry(dataset, geometry, cfg, entry=entry)
             _, held, vinfo = P._view_split(scene, cfg)
@@ -289,7 +299,9 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None, resume=Fal
                 log("[semantic-fit] background families winning the text argmax (Gaussians): {}".format(bg_sub))
             S_proto, P_prior = None, P_text
             head_rec, proto_cov, ref_mass, direct = None, None, np.zeros(N), np.zeros(N, bool)
-            if refd is not None:
+            ref_detect = thresholded and sf["detection"]["fruit_source"] == "reference"
+            ref_det_rec = None
+            if refd is not None and not ref_detect:     # prototypes / head (a reference fruit source fits its own)
                 from fruit3dgspp.features.extract import prompt_image_features
                 from fruit3dgspp.features.reference_labels import set_membership, soft_token_labels
                 from fruit3dgspp.training.semantic_head import token_blocks
@@ -339,12 +351,40 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None, resume=Fal
                                                       n_eff, sf["min_effective_views"])
                 fusion_rec["class_changes_primary_to_fused"] = MS.change_matrix(
                     fusion_arrays["class_s{}".format(sf["feature_scale"])], cls).tolist()
+            elif thresholded:
+                # hierarchical threshold detection (reasoning.threshold_detection): foreground first, then each
+                # plant class where its own confidence passes its own threshold; the rest stays unknown
+                det = sf["detection"]
+                S_fg = SC.pooled_scores(cos_t, [[prompts.index(q) for q in fg_prompts]], sf["text_pooling"],
+                                        sf["pooling_temperature"] or tau)[:, 0]
+                dres = TD.detect(S_text, S_fg, tau, det["foreground_threshold"], det["background_threshold"],
+                                 det["class_thresholds"], fv.valid, fv.n_views, sf["min_views"])
+                P_final, cls, status, margin = dres["P"], dres["class"], dres["status"], dres["margin"]
+                fusion_arrays = {"detection_confidence": dres["conf"].astype(np.float32),
+                                 "foreground_confidence": dres["c_fg"].astype(np.float32),
+                                 "s_foreground": S_fg.astype(np.float32)}
+                if ref_detect:
+                    # fruit / leaf / wood from detectors fit on the labelled registered view (foreground step kept)
+                    rres, ref_det_rec, ref_arrays, ref_mass = _reference_detection(refd, fv, dres, cams, held,
+                                                                                   gaussians, cfg, log)
+                    P_final, cls, status, margin = rres["P"], rres["class"], rres["status"], rres["margin"]
+                    direct = (ref_mass >= sf["detection"]["reference_fit"]["min_contribution"]) & fv.valid
+                    fusion_arrays.update(ref_arrays)
+                log("[semantic-fit] threshold detection: foreground {} of {} valid Gaussians (c_fg >= {}), background "
+                    "{}, undecided {}; plant thresholds {} (similarity margins {})".format(
+                        int(((cls > 0) | (status == TD.STATUS_NOT_DETECTED)).sum()), int(np.asarray(fv.valid).sum()),
+                        det["foreground_threshold"], int((cls == SC.CLASS_IDS["background"]).sum()),
+                        int((status == TD.STATUS_UNDECIDED_FOREGROUND).sum()), det["class_thresholds"],
+                        {k: round(TD.margin_of(v, tau), 4) for k, v in det["class_thresholds"].items()}))
             else:
                 cls, status, margin = SC.class_status(P_final, fv.valid, fv.n_views, sf["min_views"], sf["min_margin"])
             log("[semantic-fit] classes {} | unknown (-1) {}".format(
                 {n: int((cls == k).sum()) for k, n in enumerate(SC.CLASS_NAMES)}, int((cls < 0).sum())))
+            # per-view votes are argmax votes of the text scorer: not computed for a thresholded field
+            if sf["view_voting"] and thresholded:
+                log("[semantic-fit] view votes skipped: decision threshold (the votes are argmax votes)")
             votes = _view_votes(out, space, g_hash, c_hash, cams, gaussians, cfg, scorer, cls, log) \
-                if sf["view_voting"] else None
+                if sf["view_voting"] and not thresholded else None
             entry.update(P._check_unchanged(cfg, gaussians, cams, g_hash, c_hash))
         entry["mask_files_opened"] = list(hits)
         if refd is not None:
@@ -372,7 +412,8 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None, resume=Fal
         hist = {"classes": {n: int((cls == k).sum()) for k, n in enumerate(SC.CLASS_NAMES)},
                 "background_family_text_winners": bg_sub,
                 "unknown": int((cls < 0).sum()),
-                "status": {SC.STATUS_NAMES[k]: int((status == k).sum()) for k in SC.STATUS_NAMES}}
+                "status": {TD.STATUS_NAMES[k]: int((status == k).sum()) for k in TD.STATUS_NAMES
+                           if k in SC.STATUS_NAMES or thresholded}}
         _semantic_ply(os.path.join(sdir, "3d", "semantic_classes.ply"), gaussians, cls, P_final, status, sf)
         from fruit3dgspp.pipeline import encoder_identity
         enc_ids = sorted({encoder_identity(out, read_json(os.path.join(out, "features", d, "index.json"))["encoder"])
@@ -383,7 +424,12 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None, resume=Fal
                "fruit_type": sf["fruit_type"], "fruit_species": SC.fruit_species(sf["fruit_type"]),
                "class_names": list(SC.CLASS_NAMES),
                "background_subclasses": [k for k in families if k not in SC.CLASS_NAMES],
-               "prompts": families, "tau": tau, "tau_source": tau_src, "text_pooling": sf["text_pooling"],
+               "prompts": families, "decision": sf["decision"],
+               "detection": dict(sf["detection"], foreground_prompts_filled=fg_prompts,
+                                 similarity_margins={k: TD.margin_of(v, tau) for k, v in
+                                                     sf["detection"]["class_thresholds"].items()},
+                                 reference_detection=ref_det_rec)
+               if thresholded else None, "tau": tau, "tau_source": tau_src, "text_pooling": sf["text_pooling"],
                "pooling_temperature": sf["pooling_temperature"],
                "space_id": space, "space_ids": fusion_rec["space_ids"] if fusion_rec else [space],
                "fusion": fusion_rec, "geometry_hash": g_hash, "camera_hash": c_hash, "encoders": enc_ids,
@@ -398,8 +444,11 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None, resume=Fal
 
 
 def _arm_name(sf, refd):
+    """Human-readable name of the semantic-field variant (recorded in semantic.json)."""
     if refd is None:
         return "P2-text (zero-shot four-class)"
+    if sf["decision"] == "threshold" and sf["detection"]["fruit_source"] == "reference":
+        return "reference-view detectors (text foreground, cross-validated fruit threshold)"
     return {"none": "P2-prototypes", "token": "P3 soft-token head",
             "token_render": "P5 token + rendered reference loss"}[sf["head"]["mode"]]
 
@@ -415,6 +464,120 @@ def _token_fit(scorer, tok, soft, tok_ok, val_tok, sets):
             "train_blocks_agreement": float(hit[~v].mean()) if (~v).any() else None,
             "validation_blocks_agreement": float(hit[v].mean()) if v.any() else None,
             "tokens": int(tok_ok.sum())}
+
+
+def _reference_detection(refd, fv, step1, cams, held, gaussians, cfg, log):
+    """detection.fruit_source "reference" (reasoning.reference_detection): fit the fruit and leaf / wood / background
+    detectors on the labelled registered view and choose the fruit threshold by block cross-validation of that
+    view's rendered decision (no other view is read).
+
+    Args:
+        refd: read_reference result (registered_view; record["camera"] set by check_registered_reference).
+        fv: FieldView of the scored field (unit rows); step1: threshold_detection.detect result (text foreground).
+        cams, held: feature / held-out cameras; gaussians: frozen GaussianModel; cfg: configuration; log: logger.
+    Returns:
+        (reference_detection.combine result, record dict, extra arrays for semantic_field.npz,
+         [N] compositing weight of every Gaussian in the reference view).
+    """
+    import torch
+    from fruit3dgspp.features.lifting import default_pipe, transpose_render
+    from fruit3dgspp.features.reference_labels import labels_to_size
+    from fruit3dgspp.reasoning import reference_detection as RD
+    from fruit3dgspp.reasoning import threshold_detection as TD
+    from fruit3dgspp.training.semantic_head import spatial_blocks
+    from fruit3dgspp.visualization import render_channels
+    rf = cfg["semantic_field"]["detection"]["reference_fit"]
+    seed = int(cfg["execution"]["seed"])
+    N = len(fv.valid)
+    cam = {c.image_name: c for c in list(cams) + list(held)}[refd["record"]["camera"]]
+    H, W = int(cam.image_height), int(cam.image_width)
+    sets = [tuple(int(c) for c in st) for st in refd["sets"]]
+    set_idx = labels_to_size(refd["labels"], H, W)                  # -1 = void
+    bid, _ = spatial_blocks(H, W, rf["blocks"], 0)
+    F = int(rf["folds"])
+    fold_px = [(bid % F) == f for f in range(F)]
+    fruit_px = np.isin(set_idx, [k for k, st in enumerate(sets) if st == (RD.FRUIT,)])
+    non_px = np.isin(set_idx, [k for k, st in enumerate(sets) if RD.FRUIT not in st])
+    pipe = default_pipe()
+    chan = np.stack([np.ones((H, W))] + [set_idx == k for k in range(len(sets))] + fold_px).astype(np.float32)
+    Z = transpose_render(cam, gaussians, pipe, torch.as_tensor(chan, device="cuda")).double().cpu().numpy()
+    lab = RD.reference_gaussian_labels(Z[:, 0], Z[:, 1:1 + len(sets)], Z[:, 1 + len(sets):], sets, fv.valid,
+                                       rf["min_contribution"], rf["inside"])
+    vi = np.nonzero(lab["visible"])[0]
+    y, fold = lab["label"][vi].astype(np.int64), lab["fold"][vi].astype(np.int64)
+    fg_all = (step1["status"] == TD.STATUS_NOT_DETECTED) | np.isin(step1["class"], TD.PLANT)
+    fgv = fg_all[vi]
+    log("[semantic-fit] reference {}: {} visible Gaussians, {} fruit, {} non-fruit, {} unlabelled; folds {}".format(
+        cam.image_name, vi.size, int((y == 1).sum()), int((y == 0).sum()), int((y < 0).sum()),
+        [int(((fold == f) & (y >= 0)).sum()) for f in range(F)]))
+    X = np.asarray(fv.rows(vi), np.float32)
+    use = RD.balanced_negatives(y, rf["max_negatives"], seed)
+
+    # leaf / wood / background: reference singleton labels where present, else the text detector's decided class
+    fallback = np.where(step1["status"][vi] == 0, step1["class"][vi], -1)
+    y_nf = RD.nonfruit_training_labels(lab["set_share"][vi], sets, y, fallback, rf["inside"])
+    nf_rows = use & (y_nf >= 0)
+    nf_classes = np.unique(y_nf[nf_rows])
+    nf_rec = {"training_rows": {SC.CLASS_NAMES[int(c)]: int((y_nf[nf_rows] == c).sum()) for c in nf_classes},
+              "labels": "reference singleton label sets where present, else the text threshold detector's class"}
+    if nf_classes.size == 0:
+        raise ValueError("no reference non-fruit Gaussian has a leaf / wood / background label")
+    if nf_classes.size == 1:                                         # one class: it is the only non-fruit outcome
+        p_nf = np.full((N, 3), np.nan)
+        p_nf[fv.valid] = 0.0
+        p_nf[fv.valid, RD.NONFRUIT.index(int(nf_classes[0]))] = 1.0
+    else:
+        Wn, bn, cn = RD.fit_logistic(X[nf_rows], y_nf[nf_rows], rf["nonfruit_C"], rf["max_iter"])
+        p_nf = RD.nonfruit_probabilities(fv.text_cos(Wn, chunk=131072) + bn[None], cn)
+    # decision with no fruit at all: the categories every candidate starts from
+    base = RD.combine(step1, np.where(fv.valid, -1e30, np.nan), 0.0, p_nf, rf["nonfruit_threshold"])["class"]
+    valid = np.asarray(fv.valid, bool)
+
+    def rendered_counts(cols, f):
+        """tp / fp / fn of fruit on fold f's labelled pixels for each candidate column (production class render)."""
+        out = []
+        for c0 in range(0, cols.shape[1], 10):
+            R = cols[:, c0:c0 + 10]
+            oh = np.zeros((N, 6 * R.shape[1]), np.float32)
+            for j in range(R.shape[1]):
+                cls = base.astype(np.int64).copy()
+                cls[vi[R[:, j]]] = RD.FRUIT
+                cat = np.where(valid, np.where(cls >= 0, cls, 4), 5)
+                oh[np.arange(N), 6 * j + cat] = 1.0
+            V, _, _ = render_channels(cam, gaussians, pipe, oh, np.ones(N, np.float32), 0.05)
+            for j in range(R.shape[1]):
+                Vk = V[6 * j:6 * j + 6]
+                lb = np.argmax(np.nan_to_num(Vk, nan=-1.0), axis=0)
+                pr = (lb == RD.FRUIT) & np.isfinite(Vk[0]) & fold_px[f]
+                out.append(((pr & fruit_px).sum(), (pr & non_px).sum(), (~pr & fruit_px & fold_px[f]).sum()))
+        return np.array(out, np.int64)
+
+    shares = [float(r) for r in rf["shares"]]
+    sel = RD.select_fruit_detector(X, y, fold, fgv, [float(c) for c in rf["C"]], shares, F, rendered_counts,
+                                   rf["max_negatives"], seed)
+    for C, cur in sel["curves"].items():
+        j = int(np.argmax(cur))
+        log("[semantic-fit] reference cross-validation C {:g}: best pooled IoU {:.3f} at fruit share {:.3f}".format(
+            C, cur[j], shares[j]))
+    tr = use & (y >= 0)
+    w, b, _ = RD.fit_logistic(X[tr], y[tr], sel["C"], rf["max_iter"])
+    t = RD.share_threshold((X @ w[0] + b[0])[fgv], sel["share"])
+    score = fv.text_cos(w, chunk=131072)[:, 0] + b[0]
+    res = RD.combine(step1, score, t, p_nf, rf["nonfruit_threshold"])
+    rec = {"reference_view": cam.image_name, "selected_C": sel["C"], "selected_share": sel["share"],
+           "cv_rendered_iou": sel["cv_iou"], "cv_curves": {str(k): v for k, v in sel["curves"].items()},
+           "fruit_threshold": float(t), "labelled_gaussians": {"fruit": int((y == 1).sum()), "non_fruit":
+                                                               int((y == 0).sum()), "unlabelled": int((y < 0).sum())},
+           "nonfruit": nf_rec, "detected": {n: int((res["class"] == k).sum()) for k, n in enumerate(SC.CLASS_NAMES)},
+           "note": "the fruit detector, its strength and its threshold come from the reference view alone "
+                   "(block cross-validation); the foreground step is the text one"}
+    log("[semantic-fit] reference detection: C {:g}, fruit share {:.3f} (CV IoU {:.3f}), threshold {:.4f}, "
+        "{} fruit Gaussians; non-fruit training rows {}".format(sel["C"], sel["share"], sel["cv_iou"], t,
+                                                                rec["detected"]["target_fruit"],
+                                                                nf_rec["training_rows"]))
+    arrays = {"reference_fruit_score": score.astype(np.float32), "reference_label": lab["label"],
+              "p_nonfruit": np.asarray(p_nf, np.float32), "c_fruit": res["c_fruit"].astype(np.float32)}
+    return res, rec, arrays, Z[:, 0]
 
 
 def _train_head(scorer, tok, soft, tok_ok, val_tok, M, refd, fv, P_prior, cams, held, gaussians, cfg, log):

@@ -479,9 +479,14 @@ class ViewEvidence(object):
     logp_tok: optional [T, 4] log class probabilities of the view's OWN tokens under the semantic field's text
     scorer (mcm.proposal_score_mode direct_and_rendered); None = rendered evidence only (baseline).
     direct_half: effective pure tokens at which the direct confidence is 1/2.
+    fruit_map: optional [H, W] float32 2D fruit decisions of the view (1 fruit, 0 not fruit, -1 no decision), the
+    region-fruit stage's self-trained proposal decisions painted smallest-wins (mcm.proposal_score_mode
+    region_fruit); None = not used.
     """
 
-    def __init__(self, num, K, U, tok, F_tok, edge, depth=None, depth_grad=None, logp_tok=None, direct_half=4.0):
+    def __init__(self, num, K, U, tok, F_tok, edge, depth=None, depth_grad=None, logp_tok=None, direct_half=4.0,
+                 fruit_map=None):
+        self.fruit_map = fruit_map
         self.num, self.K, self.U = num, K, U
         self.logp_tok, self.direct_half = logp_tok, float(direct_half)
         self.tok = tok
@@ -556,6 +561,11 @@ def region_stats(m, ev):
     st.update(descriptor=desc, token_purity=purity, token_pixels=tok_px)
     if getattr(ev, "logp_tok", None) is not None:
         st.update(direct_evidence(st, t if ev.F_tok is not None else np.zeros(0, np.int64), ev))
+    if getattr(ev, "fruit_map", None) is not None:
+        # share of the region's decided pixels that the 2D region-fruit decisions call fruit (NaN: none decided)
+        f = ev.fruit_map[sl][M_]
+        f = f[f >= 0]
+        st["fruit_2d"] = float(f.mean()) if f.size else float("nan")
     d = ev.depth[sl][M_] if ev.depth is not None else np.zeros(0)
     d = d[np.isfinite(d)]
     st.update(mean_depth=float(d.mean()) if d.size else None, depth_frac=float(d.size) / max(area, 1))
@@ -627,7 +637,18 @@ def confident(st, mc, min_margin):
 
 
 def region_class(st, mc, min_margin):
-    """Confident winner class id or -1."""
+    """Confident winner class id or -1.
+
+    With 2D region-fruit decisions (st["fruit_2d"], mcm.proposal_score_mode region_fruit) they decide the target
+    class: share >= mcm.region_fruit_min_share -> target fruit; a region the rendered field calls fruit but the
+    2D decisions do not -> -1 (no confident class); otherwise the rendered rule (non-fruit classes).
+    """
+    f2 = st.get("fruit_2d")
+    if f2 is not None and np.isfinite(f2):
+        if f2 >= mc.get("region_fruit_min_share", 0.5):
+            return TARGET
+        if st["winner"] == TARGET:
+            return -1
     return int(st["winner"]) if confident(st, mc, min_margin) else -1
 
 

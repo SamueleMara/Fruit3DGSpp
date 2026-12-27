@@ -1041,3 +1041,185 @@ Real data actually run
   - Old to new, Gaussians that became background: 660 leaf, 237 wood, 16 target, 992 unknown.
   - A further 52 target, 571 leaf and 93 wood became unknown. No Gaussian left background.
   - target_fruit 642 -> 574. No ground truth, so whether this is better is not measured.
+
+## 2026-12-24: tree01 MCM returned 0 objects. Cause: int32 overflow in vote() (fixed, uncommitted)
+- Run: `obj_mcm_45cfc9c332` / `obj_mcm_grow_530a65096d` on `sem_zeroshot_apple_67084a7cac`, region cache `reg_2f0adac61a`.
+  - Time: 8 h 51 min (views 6.2 h, association + voting 2.1 h). No OOM.
+  - 144,247 regions, 48,197 of them target (~140 per view; loopmap Grounded-SAM has a median of 54 apple instances per view).
+  - 10,990 candidate clusters: 65% single-view, 26% in >= 3 views.
+- The decision accepted nothing. Only 446 Gaussians had support_views >= 2 (median 0), even for clusters seen in 61 views.
+- Root cause: the region-table CSR indices are int32 (829806e memory change). `vote()` built the keys `ids * C + k`
+  and `(ids * C + k) * V + v` in int32; numpy 1.21 keeps int32 when multiplying by a Python int. tree01 has
+  N * C * V ~ 3.1e6 * 1.1e4 * 344 ~ 1e13, so the keys wrapped and every cluster vote / support count was scrambled.
+- Other scenes: N * C * V <= ~2e8 < 2^31, so they are unaffected.
+- Fix: `ids` cast to int64 in `vote()`. Defensive int64 casts in `seeded_region_growth.local_growth`
+  (node * K exceeds int32 beyond ~690 objects on 3.1 M Gaussians) and `fruit_objects.fragment_graph`.
+  MCM_VERSION "1" -> "2", so no wrapped artifact is reused; every mcm id changes.
+- Regression test `test_vote_keys_do_not_overflow_int32`: fails without the cast, passes with it. Suite: 318 OK (3 skipped).
+- Vote-derived numbers of the tree01 run (winners, vetoes, unresolved reasons) are invalid. Region and association
+  counts come before the vote and stand.
+
+## 2026-12-26: tree01 dispersed apple label -> region-fruit stage (self-trained SAM-region classifier), uncommitted
+Reference everywhere below: loopmap Grounded-SAM 2 "apple" masks (`D/masks`, `D/mask_instances`): ANOTHER MODEL'S
+OUTPUT, used only to score (user decision 2026-12-26: reference only, never an input). Numbers = agreement with it.
+
+### 2D diagnosis (exploration scripts, scale-4 tokens, cached SAM proposals reg_2f0adac61a)
+- Dev views (used to choose settings): frame_00002, 00059, 00125, 00183, 00243, 00301 (sorted index 0, 57, ... 285).
+  Test views (checked once, after freezing): frame_00030, 00092, 00153, 00211, 00272, 00329.
+- Pixel fruit agreement on dev views:
+
+  | rule | IoU | precision | recall |
+  |---|---|---|---|
+  | per-token 4-class text argmax (production) | 0.113 | 0.115 | 0.870 |
+  | per-token, foreground first (fg vs background, then fruit vs leaf+wood) | 0.115 | 0.117 | 0.870 |
+  | SAM region, mean token log-prob, argmax | 0.244 | 0.256 | 0.839 |
+  | SAM region, foreground first | 0.248 | 0.260 | 0.839 |
+  | dino.txt image embedding of the region crop WITH context (1.5x / 3x) | 0.04-0.05 | ~0.05 | ~0.9 |
+  | dino.txt embedding of the MASKED crop (outside grey), argmax / foreground first | 0.299 / 0.326 | 0.415 / 0.491 | 0.516 / 0.493 |
+  | masked crop AND region tokens agree | 0.439 | 0.813 | 0.489 |
+  | oracle: region labelled by its reference overlap >= 0.5 (proposal upper bound) | 0.864 | 0.959 | 0.897 |
+
+  The proposals are not the bottleneck (oracle 0.86; 93.6% of reference fruit pixels lie in some proposal):
+  the region classification is.
+- Self-training (logistic regression, class-balanced, L2 C, on region descriptors = pixel-mean token features;
+  pseudo labels from the text only):
+  - pseudo labels "crop AND token" -> dev IoU 0.687 (P 0.928, R 0.726) at C 0.1, accept 0.8; frozen; test 0.690
+    (P 0.912, R 0.739).
+  - pseudo labels from tokens only (positive P_fruit >= 0.8, negative <= 0.2), same C / accept: dev 0.664, test
+    0.690 (P 0.863, R 0.775). Less stable across C / threshold (e.g. accept 0.5: 0.31 / 0.38) than with crops.
+  - foreground first inside the token-only self-training (background regions neither trained on nor called
+    fruit): dev 0.668, test 0.693 (+0.004 / +0.003). Small because the text calls only ~3% of tree01 regions
+    background; the confusion is fruit vs leaf. Kept on (region_fruit.foreground_first).
+  - Built: token-only variant (no extra encoder pass; the crop variant would need ~1 h of dino.txt crops on
+    344 views in the loopmap env).
+
+### region-fruit stage (production) and 3D results
+- Code: `src/fruit3dgspp/reasoning/region_fruit.py` (region evidence, pseudo labels, class-balanced L2 logistic
+  regression on scipy L-BFGS (coefficients equal scikit-learn's in a unit test), smallest-wins painting, probability
+  merge), `src/fruit3dgspp/region_semantics.py` (stage), command `run_fruit3dgspp.py region-fruit --semantic-id
+  <text field> --region-id <proposals>`, scene-runner step `regionfruit` (after proposals; mcm / grow use the new
+  field), config section `region_fruit`. Per-view region evidence cached under
+  `semantics/<source>/region_evidence/<region_id>/` (pass 1 on tree01: 33 min, then reused).
+- Regularisation per region (`l2_per_region` 3.45e-3 = C 0.1 at the 2899 dev regions): the first production run with a
+  FIXED C on 145,722 training regions had ~50x weaker L2 and dropped 2D dev IoU to 0.408 (thr 0.8); per-region L2
+  restores dev 0.672 / test 0.690 (2D, 6+6 views).
+- 3D agreement (`tools/mask_agreement.py`, hard class render; dev = every 8th view from 0 (43); test = every 8th
+  from 4 minus the 6 dev exploration views (42)):
+
+  | field | split | precision | recall | IoU |
+  |---|---|---|---|---|
+  | sem_zeroshot_apple_67084a7cac (text, 612k fruit Gaussians) | test | 0.127 | 0.863 | 0.124 |
+  | sem_regionfruit_apple_153fda8d63 (41k fruit Gaussians) | dev | 0.821 | 0.606 | 0.535 |
+  | sem_regionfruit_apple_153fda8d63 | test | 0.842 | 0.589 | 0.530 |
+
+  Old objects obj_mcm_grow_0fcac1226a on test: union IoU 0.106 (P 0.54, R 0.12); instances P 0.17 R 0.06 F1 0.09
+  (reference median 52.5 instances per view, prediction 19).
+- Lifting ceiling (DIAGNOSTIC ONLY, reference masks lifted with the same transpose and rendered back, dev views):
+  IoU 0.592 / 0.552 / 0.484 at rendered share >= 0.3 / 0.4 / 0.5. The region-fruit field (0.535; 0.559 at rendered
+  q >= 0.4) is close to it: lift + render of this 3DGS (or the reference's own cross-view inconsistency) limits the
+  rendered agreement, not the 2D decisions.
+- Tried, not adopted (dev views only): lifting classifier probabilities (best IoU 0.455); size-gated votes (big regions
+  cast no vote: 0.520-0.527); second self-training round from the lifted multi-view consensus (2D dev 0.672 -> 0.69-0.70,
+  but 3D dev 0.530 vs 0.535; kept as region_fruit.self_training_rounds, default 1).
+- MCM with the rendered region-fruit field classified only 9-14 target regions per view (dev views; reference ~54
+  apples). New `mcm.proposal_score_mode region_fruit`: the target class of an MCM region comes from the 2D region-fruit
+  decisions (share of fruit-decided pixels >= mcm.region_fruit_min_share 0.5). On 3 dev views, 2D instance agreement of
+  the MCM target regions: rendered P 0.714 R 0.248 F1 0.368; region_fruit P 0.569 R 0.406 F1 0.474; region_fruit
+  without local_merge P 0.533 R 0.485 F1 0.508. The region-fruit decisions painted smallest-wins as instances give F1
+  0.543 on the 6 dev views (largest-fruit-wins 0.467).
+- Lemons check (settings frozen from tree01; lemons dataset masks, provenance unknown, unverified; the 14
+  registered = feature views, no held-out view exists):
+
+  | lemons | semantic P / R / IoU | objects union IoU | instances P / R / F1 |
+  |---|---|---|---|
+  | text field sem_zeroshot_lemon_3faf360a07, objects obj_mcm_grow_217e859aa0 (rendered) | 0.857 / 0.847 / 0.742 | 0.659 | 0.52 / 0.68 / 0.59 |
+  | sem_regionfruit_lemon_8c11909b93, objects obj_mcm_grow_909e385370 (rendered) | 0.964 / 0.763 / 0.742 | 0.648 | 0.49 / 0.63 / 0.55 |
+  | sem_regionfruit_lemon_8c11909b93, obj_mcm_grow_e1b5000478 (mcm.proposal_score_mode region_fruit) | same | 0.641 | 0.46 / 0.61 / 0.52 |
+
+  4 objects in all three; 38 reference instance-views, so the F1 differences are 2-3 matches. region-fruit does not
+  hurt lemon pixels (same IoU, more precise); mcm region_fruit mode stays opt-in (tree01 only).
+
+## 2026-12-26 (later): hierarchical threshold detection (`semantic_field.decision: threshold`)
+
+User design: Grounded-SAM logic in 3D on the lifted feature field: foreground first ("{fruit} tree", "fruit tree",
+"tree", "plant" against background + ground/floor + sky/roof), then on the foreground each plant class detected
+where its own one-vs-rest confidence passes its own threshold; nothing detected -> unknown (no best-fit labelling).
+Code: `reasoning/threshold_detection.py` (pure; tests `test_threshold_detection.py`, synthetic fixtures),
+`semantic-fit` branch in `object_extraction.py`, config `semantic_field.decision` / `semantic_field.detection`
+(defaults keep the old argmax ids: INTRODUCED_DEFAULTS). Confidence c = sigmoid(margin / tau), tau = 1/100 (dino.txt),
+so t = 0.99 is a similarity margin of 0.046. Opt-in; default stays argmax.
+
+All numbers: agreement with the loopmap Grounded-SAM masks (another model's output, not ground truth).
+
+- Gaussian level, tree01 (lifted reference, all views, in-sample diagnostic): fruit - max(leaf, wood) AUC 0.986 (raw
+  apple cosine 0.846); reference-apple p10 margin 0.049, non-apple p99 0.021; argmax (margin 0) labels ~10 % of the
+  2.2 M non-apple Gaussians apple -> the dispersed label.
+- tree01 field `sem_zeroshot_apple_03b3b3222d` (fg 0.5, fruit 0.99, leaf/wood 0.9): 43,423 fruit, 553,523 background,
+  526,646 leaf, 22,856 wood, 1.97 M unknown. Rendered, 20 dev views: P 0.771 R 0.613 IoU 0.519 (argmax 0.124,
+  region-fruit 0.535 on 43 dev views; lift ceiling 0.48-0.59). Sweep fruit 0.9/0.95/0.98/0.99/0.995/0.997:
+  IoU 0.398/0.467/0.512/0.519/0.516/0.501. Foreground step: no effect on fruit (0.519 with and without; fg 0.8-0.95:
+  0.518), it removes 554 k background Gaussians.
+- lemons field `sem_zeroshot_lemon_9083f85d09` (14 views, all): fruit 0.5/0.6/0.7/0.8/0.9/0.95/0.98/0.99 -> IoU
+  0.553/0.629/0.696/0.712/0.710/0.676/0.604/0.521; argmax text field 0.742. A fixed threshold does not transfer:
+  dino.txt similarities are not calibrated across scenes (tree01 best 0.99, lemons best 0.8). A per-scene 1D Gaussian
+  mixture on the margin does not give usable thresholds (fruit mode ~1.5 % of the foreground).
+- 2D MCM target regions on 3 dev views (instance F1): threshold field rendered 0.421, rendered + no local merge 0.484
+  (region_fruit mode 0.508); region_min_known 0.2/0.1/0.05: 0.492/0.469/0.408; SAM regions by detected-fruit share
+  0.40-0.45. ORACLE (SAM proposals classified by the reference itself, diagnostic): F1 0.647-0.673 -> the automatic
+  SAM proposals bound any region-based instance step on these views.
+
+### tree01 objects (43 dev views, every 8th from 0)
+
+| objects | union IoU (P / R) | instance P / R / F1 | pred / ref per view |
+|---|---|---|---|
+| old `obj_mcm_grow_0fcac1226a` (text argmax) | 0.115 (0.51 / 0.13) | 0.15 / 0.06 / 0.087 | 21 / 56 |
+| `obj_mcm_90478af6e6` (region-fruit, region_fruit mode, no local merge) | 0.149 (0.92 / 0.15) | 0.41 / 0.10 / 0.158 | 13 / 56 |
+| `obj_mcm_grow_cb4a03c765` (+ grow) | 0.195 (0.90 / 0.20) | 0.42 / 0.11 / 0.174 | 13 / 56 |
+
+MCM bottleneck: 20,921 target regions -> 4,898 clusters -> 139 objects; of 41 k fruit Gaussians 23.6 k unresolved
+"insufficient support" (median informative vote fraction 0.43 < min_vote_informative 0.5). Re-deciding the stored
+votes (production `decide`, dev): informative 0.3/0.2/0.1/0.0 -> F1 0.187/0.196/0.202/0.200, union IoU
+0.188/0.203/0.223/0.231 (no setting adopted yet). The association, not the decision, is the larger limit (~200
+clusters with >= 30 Gaussians and >= 2 voting views).
+
+Threshold-field objects, finished (`obj_mcm_a38aa34099` -> grow `obj_mcm_grow_d843e2c34a`, rendered mode, local merge
+off; 43 dev views): union IoU 0.185 (P 0.907 R 0.188), instances P 0.401 R 0.097 F1 0.157, 13 / 56 per view: no
+better than region-fruit (same MCM bottleneck).
+
+## 2026-12-27: one labelled reference view drives fruit / leaf / wood detection (`detection.fruit_source: reference`)
+
+User request: use the fruit positions of ONE view as the reference for fruit, leaf and trunk finding. No human
+annotation exists for tree01; the reference is the loopmap Grounded-SAM 2 mask of one view (unverified model output),
+lemons the dataset's own mask (provenance unknown). The reference view is never scored.
+
+Method (`reasoning/reference_detection.py`, stage `object_extraction._reference_detection`, pure parts tested in
+`test_reference_detection.py` on synthetic fixtures): the mask is lifted onto the Gaussians with the exact transpose
+render (visible: weight >= 0.5 px; fruit / non-fruit: >= 0.9 of the weight on fruit / non-fruit pixels). Fruit
+detector = class-balanced logistic regression on the lifted unit features; its C and its fruit share rho (of the
+reference-visible foreground) chosen by 4-fold block cross-validation (8x8 blocks, fold = id % 4) of the RENDERED
+decision against the mask, on the reference view only; refit on all; threshold = same share. Leaf / wood /
+background = 3-class logistic regression on reference non-fruit Gaussians labelled by the text threshold detector
+(singleton reference labels win where present); detected at p >= 0.9, else unknown. Foreground step = text (as
+before). Opt-in: `train_fruit3dgspp.py --reference-image I --reference-label L --reference-source S`.
+
+Scratch exploration first (same production functions; tree01 scale-4 field, 43 dev views, reference left out):
+- prototypes (k-means) are much weaker than the logistic regression (IoU 0.31 vs 0.54 on frame_00182).
+- threshold from one view's validation blocks (Gaussian level) is unstable: frame_00182 / 00044 / 00314 -> IoU
+  0.542 / 0.400 / 0.483; with the right threshold (diagnostic dev sweep) 00044 reaches 0.540: the features are fine,
+  the one-view calibration is the problem. frame_00044's validation blocks hold only 4,159 apple pixels.
+- rendered calibration on held-out blocks fixed the threshold but not the C choice (00044 picked C 10 -> 0.352).
+- 4-fold block CV of the rendered decision (adopted): tree01 frame_00182 / 00044 / 00314 -> IoU 0.538 / 0.533 /
+  0.535 (all chose C 0.01-0.1, share 0.025-0.035); text threshold field 0.521, region-fruit 0.535, text argmax 0.12.
+  lemons rgb_008 (13 other views) -> 0.757; region-fruit 0.731, text threshold (0.99) 0.501, text argmax 0.742.
+- Production run, lemons (`sem_registered_view_lemon_fe7082b794`, tools/mask_agreement.py, 13 views without rgb_008):
+  P 0.877 R 0.852 IoU 0.761 (C 0.01, share 0.050, CV IoU 0.821, 2,620 fruit Gaussians).
+- Production run, tree01 (`sem_registered_view_apple_c0b2a22748`, reference frame_00182, 43 dev views): P 0.831
+  R 0.605 IoU 0.538 (C 0.1, share 0.030, CV IoU 0.637, 34,480 fruit / 1.79 M leaf / 42 k wood / 567 k background /
+  686 k unknown Gaussians). MCM + grow on it launched 2026-12-27 01:20 (rendered mode, local merge off).
+- No leaf / wood reference exists: their detections are not evaluated.
+
+- Objects on the reference-view field (tree01, `sem_registered_view_apple_c0b2a22748` -> MCM `obj_mcm_315c2e028e`
+  -> grow `obj_mcm_grow_735e31df34`, mcm.local_merge=false; 100 objects). Dev, 43 views, frame_00182 excluded
+  (`agreement/dev__obj_mcm_grow_735e31df34.json`): union P 0.901 / R 0.266 / IoU 0.259; instances P 0.462 /
+  R 0.138 / F1 0.212, 16 objects per view (reference 56), 58 merges, 2 splits. Best objects so far (region-fruit
+  + grow 0.195 / 0.174, text threshold 0.185 / 0.157) but recall is still the limit.

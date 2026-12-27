@@ -57,9 +57,11 @@ CHOICES = {
     ("region_growth", "mode"): ("local", "geodesic"),
     ("mcm", "sam_model_type"): ("vit_h", "vit_l", "vit_b"),
     ("mcm", "observability"): ("contribution", "front_depth"),
-    ("mcm", "proposal_score_mode"): ("rendered", "direct_and_rendered"),
+    ("mcm", "proposal_score_mode"): ("rendered", "direct_and_rendered", "region_fruit"),
     ("mcm", "association_mode"): ("baseline", "relation_evidence"),
     ("semantic_field", "fusion_mode"): ("equal", "reliability"),
+    ("semantic_field", "decision"): ("argmax", "threshold"),
+    ("semantic_field", "detection", "fruit_source"): ("text", "reference"),
     ("instances", "method"): ("connected_components", "hdbscan_spatial", "hdbscan_joint",
                               "boundary_aware_fragments", "ncut", "seeded_microcluster", "hybrid_legacy",
                               "signed_fragment_merge"),
@@ -373,6 +375,39 @@ DEFAULTS = {
             "sky_roof": ["sky", "roof"],
         },
         "background_subclasses": ["ground_floor", "sky_roof"],   # [] = four prompt families only
+        # Class decision (reasoning.threshold_detection): "argmax" = best-fit labelling (every Gaussian gets its most
+        # similar class; ambiguous only below min_margin); "threshold" = hierarchical detection as in Grounded-SAM's
+        # detector: foreground (detection.foreground_prompts against background + sub-classes) first, then each
+        # plant class detected on the foreground only where its own one-vs-rest confidence passes its own
+        # threshold; nothing detected -> unknown. Zero-shot single-scale only.
+        "decision": "argmax",
+        "detection": {
+            "foreground_prompts": ["{fruit} tree", "fruit tree", "tree", "plant"],
+            "foreground_threshold": 0.5,      # c_fg >= this -> foreground (c_fg = sigmoid((S_fg - S_bg) / tau))
+            "background_threshold": 0.5,      # 1 - c_fg >= this -> background; between the two -> unknown
+            # one-vs-rest confidences on the foreground (>= 0.5 keeps them exclusive); t <-> similarity margin
+            # tau * logit(t), with tau = 0.01: 0.9 -> 0.022, 0.99 -> 0.046, 0.995 -> 0.053
+            "class_thresholds": {"target_fruit": 0.99, "leaf": 0.9, "wood": 0.9},
+            # text: fruit / leaf / wood by the text one-vs-rest confidences above. reference: by detectors fit on
+            # ONE labelled registered view (semantic_field.reference, mode registered_view; e.g. a binary fruit
+            # mask), their fruit threshold chosen by block cross-validation on that view (reasoning.
+            # reference_detection); the foreground step stays the text one
+            "fruit_source": "text",
+            "reference_fit": {
+                "min_contribution": 0.5,  # visible in the reference view: compositing weight sum >= this (pixels)
+                "inside": 0.9,            # labelled Gaussian: >= this share of its weight on fruit / non-fruit pixels
+                "blocks": 8,              # blocks x blocks image grid ...
+                "folds": 4,               # ... fold = block id % folds (cross-validation)
+                "C": [0.01, 0.1, 1.0, 10.0],          # logistic-regression inverse L2 strengths tried
+                # candidate fruit shares of the reference-visible foreground Gaussians
+                "shares": [0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.035, 0.04, 0.045, 0.05, 0.075, 0.1, 0.125,
+                           0.15, 0.175, 0.2, 0.225, 0.25, 0.275, 0.3],
+                "max_negatives": 120000,  # non-fruit rows per fit (random, seeded)
+                "nonfruit_C": 1.0,        # leaf / wood / background classifier strength
+                "nonfruit_threshold": 0.9,  # its probability needed for a detection (else unknown)
+                "max_iter": 3000,
+            },
+        },
         "temperature": 0.0,           # class softmax tau; 0 = dino.txt's trained logit scale
         "text_pooling": "logmeanexp",  # per-class pooling of prompt cosines: logmeanexp | mean | max
         "pooling_temperature": 0.0,   # log-mean-exp tau_p; 0 = the class temperature
@@ -629,7 +664,10 @@ DEFAULTS = {
         # --- opt-in variants (Fruit3DGSpp_CODEX_Multiscale_Semantics_Instance_Affinity_Visual_Debug.md) ---
         # region class evidence: "rendered" (3D field only, baseline) or "direct_and_rendered" (+ the same text
         # scorer on the view's own DINO tokens pooled in the region, confidence-weighted log pool; zero-shot only)
+        # or "region_fruit" (the target class from the 2D self-trained proposal decisions of a region-fruit
+        # semantic field: share of fruit-decided pixels >= region_fruit_min_share; other classes rendered)
         "proposal_score_mode": "rendered",
+        "region_fruit_min_share": 0.5,
         "direct_token_half": 4.0,     # effective pure tokens n -> n / (n + direct_token_half) (direct confidence)
         "roi_feature_refinement": False,  # high-res ROI re-encoding: NOT implemented (needs the DINO env); refused
         # association: "baseline" (every co-observed disjoint pair is a cannot-link) or "relation_evidence"
@@ -648,6 +686,26 @@ DEFAULTS = {
         "instance_hard_min_views": 2,     # hard instance boundary: >= views with verified-different evidence
         "instance_hard_min_mass": 1.0,    # ... S- at least this
         "instance_hard_max_affinity": 0.2,  # ... and a_inst at most this
+    },
+    # region-fruit stage (fruit3dgspp.region_semantics): fruit evidence of a semantic field from SAM regions
+    # classified by a scene-specific logistic regression self-trained on the field's own text scores
+    # (pseudo labels; no annotation). Values chosen on tree01 dev views against an UNVERIFIED Grounded-SAM
+    # reference (notes/fruit3dgspp_implementation_status.md, 2026-12-26), then checked on separate test views.
+    "region_fruit": {
+        "pseudo_positive_min": 0.8,   # pseudo positive: region text P(fruit) >= this (and fruit > leaf + wood)
+        "pseudo_negative_max": 0.2,   # pseudo negative: region text P(fruit) <= this
+        "foreground_first": True,     # foreground (fruit + leaf + wood > background) before fruit: background
+                                      # regions are neither trained on nor called fruit
+        "l2_per_region": 3.45e-3,     # L2 strength per training region: min mean_i s_i loss_i + l2/2 |w|^2
+                                      # (independent of how many regions are trained on; 1 / (C n) of the
+                                      # sum-of-losses convention: C 0.1 at n = 2899 dev regions)
+        "accept": 0.8,                # region is fruit when the classifier probability >= this
+        "max_training_regions": 200000,  # seeded subsample of the pseudo-labelled regions above this
+        "max_iterations": 500,        # L-BFGS iterations
+        "min_view_weight": 1e-6,      # a view counts for a Gaussian when its covered render weight exceeds this
+        "self_training_rounds": 1,    # rounds > 1: pseudo labels from the previous round's lifted multi-view consensus
+        "consensus_positive_min": 0.5,   # ... positive: mean rendered lifted fruit share over the region >= this
+        "consensus_negative_max": 0.1,   # ... negative: <= this (foreground regions with foreground_first)
     },
     "execution": {
         "seed": 42,
@@ -773,12 +831,17 @@ def validate(cfg):
     if sf["feature_scale"] not in cfg["features"]["scales"]:
         raise ValueError("semantic_field.feature_scale {} must be one of features.scales {}".format(
             sf["feature_scale"], cfg["features"]["scales"]))
-    if sf["feature_scale"] != 1 and ref["mode"] != "none":
+    # reference prototypes / head are scored on the reference image's global (scale 1) tokens; the reference fruit
+    # source of the threshold decision fits on the lifted field itself, at any scale
+    ref_detectors = sf["decision"] == "threshold" and sf["detection"]["fruit_source"] == "reference"
+    if sf["feature_scale"] != 1 and ref["mode"] != "none" and not ref_detectors:
         raise ValueError("semantic_field.feature_scale > 1 is zero-shot only: a reference is scored on the "
-                         "global (scale 1) tokens")
+                         "global (scale 1) tokens (detection.fruit_source reference excepted)")
     if sf["temperature"] < 0 or sf["pooling_temperature"] < 0 or sf["prototypes"]["temperature"] <= 0:
         raise ValueError("semantic_field temperatures must be >= 0 (prototype temperature > 0)")
     _validate_fusion(cfg)
+    if sf["decision"] == "threshold":
+        _validate_detection(cfg)
     g = cfg["graph"]
     gsc = g["visual_feature_scales"]
     if not gsc or len(set(gsc)) != len(gsc) or any(s not in cfg["features"]["scales"] for s in gsc):
@@ -791,6 +854,7 @@ def validate(cfg):
     if set(cfg["object_graph"]["affinity_weights"]) - {"m", "v", "rgb", "plane", "k"}:
         raise ValueError("object_graph.affinity_weights keys must be among m, v, rgb, plane, k")
     _validate_mcm(cfg["mcm"])
+    _validate_region_fruit(cfg["region_fruit"])
     _validate_region_growth(cfg["region_growth"])
     if cfg["features"]["compression"] == "pca" and cfg["features"]["compression_dim"] < 1:
         raise ValueError("features.compression_dim must be >= 1 for PCA")
@@ -861,9 +925,21 @@ INTRODUCED_DEFAULTS = {
                        "view_evidence_fusion": False, "view_evidence_scale": 1, "lambda_view": 1.0,
                        "reliability": {"support_half": 1.0, "views_half": 2.0, "dispersion_weight": 1.0,
                                        "view_mass_half": 1.0},
-                       "min_effective_views": 0},
+                       "min_effective_views": 0, "decision": "argmax",
+                       "detection": {"foreground_prompts": ["{fruit} tree", "fruit tree", "tree", "plant"],
+                                     "foreground_threshold": 0.5, "background_threshold": 0.5,
+                                     "class_thresholds": {"target_fruit": 0.99, "leaf": 0.9, "wood": 0.9},
+                                     "fruit_source": "text",
+                                     "reference_fit": {"min_contribution": 0.5, "inside": 0.9, "blocks": 8,
+                                                       "folds": 4, "C": [0.01, 0.1, 1.0, 10.0],
+                                                       "shares": [0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.035,
+                                                                  0.04, 0.045, 0.05, 0.075, 0.1, 0.125, 0.15,
+                                                                  0.175, 0.2, 0.225, 0.25, 0.275, 0.3],
+                                                       "max_negatives": 120000, "nonfruit_C": 1.0,
+                                                       "nonfruit_threshold": 0.9, "max_iter": 3000}}},
     "graph": {"visual_feature_scales": [1], "visual_feature_variant": "full"},
     "mcm": {"proposal_score_mode": "rendered", "direct_token_half": 4.0, "roi_feature_refinement": False,
+            "region_fruit_min_share": 0.5,
             "association_mode": "baseline", "hard_min_common_fraction": 0.5, "hard_min_shared_gaussians": 16,
             "hard_boundary_fraction": 0.5, "hard_adjacency_hops": 2, "visibility_aware_voting": False,
             "vote_min_omega": 0.25, "instance_affinity": False, "instance_alpha": 1.0,
@@ -940,6 +1016,63 @@ def _validate_region_growth(rg):
             raise ValueError("region_growth.{} is not implemented in this version".format(k))
 
 
+def _validate_detection(cfg):
+    """semantic_field.decision "threshold": thresholds in [0.5, 1], foreground prompts given, single scale; text
+    fruit source zero-shot, reference fruit source with one registered labelled view and valid fit options."""
+    from fruit3dgspp.reasoning.threshold_detection import check_thresholds
+    sf = cfg["semantic_field"]
+    det = sf["detection"]
+    if not det["foreground_prompts"] or any(not isinstance(p, str) or not p.strip() for p in det["foreground_prompts"]):
+        raise ValueError("semantic_field.detection.foreground_prompts must be a non-empty list of prompts")
+    check_thresholds(det["foreground_threshold"], det["background_threshold"], det["class_thresholds"])
+    if sf["feature_scales"] or sf["view_evidence_fusion"]:
+        raise ValueError("semantic_field.decision threshold is implemented for the single-scale field only "
+                         "(feature_scales [], view_evidence_fusion false)")
+    if det["fruit_source"] == "text" and sf["reference"]["mode"] != "none":
+        raise ValueError("semantic_field.decision threshold with detection.fruit_source text is zero-shot: "
+                         "reference.mode must be none (use fruit_source reference for a labelled view)")
+    if det["fruit_source"] == "reference":
+        # the labelled view itself (reference.mode registered_view) is required by semantic-fit only: the later
+        # stages read the finished field and carry no reference
+        if sf["reference"]["mode"] not in ("none", "registered_view"):
+            raise ValueError("detection.fruit_source reference needs a registered-view reference, not {}".format(
+                sf["reference"]["mode"]))
+        if sf["head"]["mode"] != "none":
+            raise ValueError("detection.fruit_source reference fits its own detectors: head.mode must be none")
+        rf = det["reference_fit"]
+        if not (float(rf["min_contribution"]) > 0 and 0.5 < float(rf["inside"]) <= 1.0):
+            raise ValueError("detection.reference_fit needs min_contribution > 0 and inside in (0.5, 1]")
+        if not (_is_int(rf["blocks"]) and _is_int(rf["folds"]) and rf["folds"] >= 2
+                and rf["blocks"] ** 2 >= rf["folds"]):
+            raise ValueError("detection.reference_fit needs integer blocks, folds >= 2 and blocks^2 >= folds")
+        if not rf["C"] or any(float(c) <= 0 for c in rf["C"]) or float(rf["nonfruit_C"]) <= 0:
+            raise ValueError("detection.reference_fit C / nonfruit_C must be positive (C a non-empty list)")
+        if not rf["shares"] or any(not 0.0 < float(r) < 1.0 for r in rf["shares"]):
+            raise ValueError("detection.reference_fit.shares must be a non-empty list in (0, 1)")
+        if not 0.5 <= float(rf["nonfruit_threshold"]) <= 1.0:
+            raise ValueError("detection.reference_fit.nonfruit_threshold must lie in [0.5, 1]")
+        if not (_is_int(rf["max_negatives"]) and rf["max_negatives"] >= 1 and _is_int(rf["max_iter"])):
+            raise ValueError("detection.reference_fit max_negatives / max_iter must be positive integers")
+
+
+def _validate_region_fruit(rf):
+    """Ranges of the region_fruit section."""
+    bad = [k for k in ("pseudo_positive_min", "pseudo_negative_max", "accept") if not 0.0 <= rf[k] <= 1.0]
+    if not rf["pseudo_negative_max"] < rf["pseudo_positive_min"]:
+        bad.append("pseudo_negative_max < pseudo_positive_min")
+    if not rf["l2_per_region"] > 0:
+        bad.append("l2_per_region")
+    if not rf["min_view_weight"] >= 0:
+        bad.append("min_view_weight")
+    bad += [k for k in ("consensus_positive_min", "consensus_negative_max") if not 0.0 <= rf[k] <= 1.0]
+    if not rf["consensus_negative_max"] < rf["consensus_positive_min"]:
+        bad.append("consensus_negative_max < consensus_positive_min")
+    bad += [k for k in ("max_training_regions", "max_iterations", "self_training_rounds")
+            if isinstance(rf[k], bool) or not isinstance(rf[k], int) or rf[k] < 1]
+    if bad:
+        raise ValueError("region_fruit settings out of range: {}".format(", ".join(bad)))
+
+
 def _validate_mcm(mc):
     """Numeric ranges of the mcm section (types are checked by _check_types)."""
     def is_int(v):
@@ -969,7 +1102,7 @@ def _validate_mcm(mc):
     if not -1.0 <= mg["feature_sim_threshold"] <= 1.0:
         bad.append("merge.feature_sim_threshold")
     bad += [k for k in ("hard_min_common_fraction", "hard_boundary_fraction", "vote_min_omega",
-                        "instance_hard_max_affinity") if not 0.0 <= mc[k] <= 1.0]
+                        "instance_hard_max_affinity", "region_fruit_min_share") if not 0.0 <= mc[k] <= 1.0]
     bad += [k for k in ("direct_token_half", "instance_alpha", "instance_reliability_half") if not mc[k] > 0]
     if not mc["instance_hard_min_mass"] >= 0:
         bad.append("instance_hard_min_mass")

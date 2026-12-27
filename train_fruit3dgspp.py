@@ -4,6 +4,7 @@
       --scene lemons --dataset D --geometry G --out OUT --fruit-type lemon
 
 Steps: geometry (clean RGB 3DGS, skipped when trained) -> extract -> encode -> lift -> semantic -> proposals ->
+regionfruit (fruit evidence from self-trained SAM-region decisions; mcm and grow use the field it makes) ->
 mcm -> grow; each in its own process and conda env, every one resumable (rerun the same command after a failure:
 finished work is reused, the MCM view stage continues after its last finished view). Choose steps with --steps,
 or start from an existing semantic field with --semantic-id. Log: <out>/logs/train_<scene>_<time>.log (+ .json
@@ -40,6 +41,12 @@ def parse_args(argv=None):
     p.add_argument("--semantic-scale", type=int, help="scale the semantic field scores (semantic_field.feature_scale)")
     p.add_argument("--set", nargs="*", action="append", default=[], metavar="KEY=VALUE",
                    help="config overrides passed to every step, e.g. mcm.points_per_side=32 (repeatable)")
+    p.add_argument("--reference-image", help="one registered view whose fruit labels drive the fruit / leaf / wood "
+                   "detectors (semantic_field.detection.fruit_source reference; needs --reference-label)")
+    p.add_argument("--reference-label", help="its label image (--reference-format)")
+    p.add_argument("--reference-source", help="who / what produced the labels (recorded with the field)")
+    p.add_argument("--reference-format", default="binary_mask", choices=("binary_mask", "indexed"),
+                   help="binary_mask: 255 fruit / 0 not fruit (default); indexed: semantic_field.reference.class_map")
     p.add_argument("--debug", action="store_true", help="write the visual debug outputs (3 views by default)")
     p.add_argument("--iterations", type=int, default=30000, help="geometry: 3DGS iterations (default 30000)")
     p.add_argument("--images-on-cpu", action="store_true",
@@ -58,6 +65,14 @@ def parse_args(argv=None):
         a.set.append("features.scales=[{}]".format(a.feature_scales))
     if a.semantic_scale is not None:
         a.set.append("semantic_field.feature_scale={}".format(a.semantic_scale))
+    if any((a.reference_image, a.reference_label, a.reference_source)):
+        if not (a.reference_image and a.reference_label and a.reference_source):
+            p.error("--reference-image, --reference-label and --reference-source go together")
+        for n in ("reference_image", "reference_label"):
+            if not os.path.isfile(getattr(a, n)):
+                p.error("--{} not found: {}".format(n.replace("_", "-"), getattr(a, n)))
+        # every step: the threshold decision with the reference fruit source (the later steps read the field)
+        a.set += ["semantic_field.decision=threshold", "semantic_field.detection.fruit_source=reference"]
     a.steps = [s.strip() for s in a.steps.split(",") if s.strip()]
     bad = [s for s in a.steps if s not in STEPS]
     if bad:

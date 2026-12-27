@@ -84,7 +84,9 @@ EDGE_STATUS = {1: "positive_accepted", 2: "cannot_link", 3: "rejected_low_cosine
                10: "negative_unknown (co-observed disjoint, support below the hard thresholds)"}
 ORIGIN = {0: "none", 1: "known_target", 2: "promoted_ambiguous (refine_ambiguous)"}
 KIND_CLUSTER, KIND_NONFRUIT, KIND_UNKNOWN = 0, 1, 2
-MCM_VERSION = "1"
+# "2": vote() keys in int64 (with int32 region-table indices, N * C * V wrapped on tree01 and scrambled every vote);
+# outputs of scenes below 2^31 are unchanged, but every mcm id changes so no wrapped artifact is reused
+MCM_VERSION = "2"
 
 
 def observed_views(Z, fmin):
@@ -913,6 +915,9 @@ def vote(table, Z, VIS, cluster, ambiguous, mc):
         rows = range(int(starts[v]), int(starts[v + 1]))
         for g in rows:
             ids, f = _row(table.F, g)
+            # the region table's CSR indices are int32 when they fit; the (Gaussian, cluster, view) keys below
+            # reach N * C * V (tree01: 3.1 M x 11 k x 344 ~ 1e13) and silently wrap in int32 arithmetic
+            ids = ids.astype(np.int64)
             assigned[ids] += f
             om = vc.omega_at(v, ids)
             w = om * f
@@ -1087,6 +1092,30 @@ def _view_evidence(cam, gaussians, pipe, out, space, Pf, known, mc, scorer=None)
         rgb, dinfo
 
 
+def region_fruit_map(out, srec, man, image_name, masks, kept, n_proposals, H, W):
+    """[H, W] float32 2D fruit decisions of one view from a region-fruit semantic field (1 / 0, -1 undecided).
+
+    The decisions are the region-fruit stage's, per proposal of the SAME proposal cache (refused otherwise),
+    painted smallest-wins on the render-grid masks (`kept` maps them to the proposal order).
+    """
+    from fruit3dgspp.object_extraction import semantic_dir
+    from fruit3dgspp.reasoning.region_fruit import paint_regions
+    rf = srec.get("region_fruit")
+    if not rf:
+        raise ValueError("mcm.proposal_score_mode region_fruit needs a region-fruit semantic field (region-fruit "
+                         "stage), {} is not one".format(srec.get("semantic_id")))
+    if rf["region_id"] != man["region_id"]:
+        raise ValueError("semantic field {} was made from proposals {}, not {}".format(
+            srec["semantic_id"], rf["region_id"], man["region_id"]))
+    with np.load(os.path.join(semantic_dir(out, srec["semantic_id"]), "region_decisions.npz")) as z:
+        names = [str(n) for n in z["view_names"]]
+        dec = z["fruit"][z["view"] == names.index(image_name)]
+    if len(dec) != n_proposals:
+        raise ValueError("view {}: {} proposals but {} region-fruit decisions".format(image_name, n_proposals,
+                                                                                      len(dec)))
+    return paint_regions(masks, dec[np.asarray(kept, np.int64)].astype(np.float32), H, W, fill=-1.0)
+
+
 def view_regions(cam, rdir, man, gaussians, pipe, out, srec, Pf, known, cfg, scorer=None):
     """Stage B of one feature view: verified proposals -> render-grid masks -> evidence -> local regions.
 
@@ -1102,6 +1131,8 @@ def view_regions(cam, rdir, man, gaussians, pipe, out, srec, Pf, known, cfg, sco
     masks, kept = MR.map_masks_nearest(masks0, H0, W0, H, W)
     quality = (info["predicted_iou"].astype(np.float64) * info["stability_score"])[kept]
     ev, rgb, dinfo = _view_evidence(cam, gaussians, pipe, out, srec["space_id"], Pf, known, mc, scorer)
+    if mc["proposal_score_mode"] == "region_fruit":
+        ev.fruit_map = region_fruit_map(out, srec, man, cam.image_name, masks, kept, len(masks0), H, W)
     min_area = max(1, int(round(mc["min_area_px"] * (H * W) / float(H0 * W0))))
     res = MR.build_view_regions(masks, quality, ev, mc, sf["min_margin"], min_area)
     return {"n_proposals": len(masks0), "info": info, "proposal_size": (H0, W0), "render_size": (H, W),

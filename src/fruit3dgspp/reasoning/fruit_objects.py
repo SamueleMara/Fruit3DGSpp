@@ -339,8 +339,8 @@ def fragment_graph(frag, K, i, j, w):
     """(fi, fj, B) adjacency of fragments with summed edge affinity B (each pair once)."""
     a, b = frag[i], frag[j]
     keep = (a >= 0) & (b >= 0) & (a != b)
-    lo, hi = np.minimum(a[keep], b[keep]), np.maximum(a[keep], b[keep])
-    key = lo * K + hi
+    lo, hi = np.minimum(a[keep], b[keep]).astype(np.int64), np.maximum(a[keep], b[keep]).astype(np.int64)
+    key = lo * K + hi                                 # int64: K^2 exceeds int32 beyond ~46 k fragments
     uniq, inv = np.unique(key, return_inverse=True)
     B = np.bincount(inv, weights=w[keep])
     return (uniq // K).astype(np.int64), (uniq % K).astype(np.int64), B

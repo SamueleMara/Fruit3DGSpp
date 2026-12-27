@@ -28,10 +28,18 @@ class SceneRunnerTests(unittest.TestCase):
             res = run_scene(a, os.path.join(d, "log.txt"))
             self.assertEqual(res["status"], "DRY_RUN")
             steps = [r["step"] for r in res["steps"]]
-            self.assertEqual(steps, ["geometry", "extract", "encode", "lift", "semantic", "proposals", "mcm", "grow"])
+            self.assertEqual(steps, ["geometry", "extract", "encode", "lift", "semantic", "proposals", "regionfruit",
+                                     "mcm", "grow"])
             cmd = {r["step"]: r["command"] for r in res["steps"]}
+            # region-fruit reads the text field and proposals; mcm / grow then use the field region-fruit makes
+            arg = lambda s, flag: cmd[s][cmd[s].index(flag) + 1]
+            self.assertEqual(arg("regionfruit", "--semantic-id"), "<semantic_id from semantic>")
+            self.assertEqual(arg("regionfruit", "--region-id"), "<region_id from proposals>")
+            self.assertEqual(arg("proposals", "--semantic-id"), "<semantic_id from semantic>")
+            self.assertEqual(arg("mcm", "--semantic-id"), "<semantic_id from regionfruit>")
+            self.assertEqual(arg("grow", "--semantic-id"), "<semantic_id from regionfruit>")
             self.assertIn("train_clean_rgb.py", cmd["geometry"][1])                   # untrained geometry is trained
-            for s in ("extract", "lift", "semantic", "proposals", "mcm", "grow"):
+            for s in ("extract", "lift", "semantic", "proposals", "regionfruit", "mcm", "grow"):
                 self.assertIn("--resume", cmd[s], s)
                 self.assertIn("features.scales=[1,4]", cmd[s], s)
                 self.assertIn("semantic_field.feature_scale=4", cmd[s], s)

@@ -380,6 +380,7 @@ def local_growth(n, gi, gj, a, trav, hard, eligible, seeds, rg):
     low_score [n], trace)."""
     from fruit3dgspp.reasoning.region_growing import best_two
     labels = seeds.copy()
+    gi, gj = np.asarray(gi, np.int64), np.asarray(gj, np.int64)    # node * K keys exceed int32 on large scenes
     rnd = np.full(n, -1, np.int32)
     ambiguous = np.zeros(n, bool)
     low = np.zeros(n, bool)

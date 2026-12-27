@@ -233,14 +233,14 @@ def stage_extract(dataset, out, cfg, images_subdir="images", resume=False):
 
 def class_set_prompts(cfg, class_set):
     """Every prompt of a class set: "semantic_debugger" (3 classes) or "semantic_field" (4 classes plus the
-    background sub-classes of semantic_field.background_subclasses, species filled in from semantic_field.fruit_type)."""
+    background sub-classes of semantic_field.background_subclasses, plus the foreground family with decision
+    "threshold"; species filled in from semantic_field.fruit_type)."""
     if class_set == "semantic_debugger":
         from fruit3dgspp.reasoning.semantic_debug import all_prompts
         return all_prompts(cfg["semantic_debugger"]["prompts"])
     if class_set == "semantic_field":
-        from fruit3dgspp.reasoning import semantic_classes as SC
-        sf = cfg["semantic_field"]
-        return SC.all_prompts(SC.fill_prompts(SC.active_families(sf), sf["fruit_type"]))
+        from fruit3dgspp.reasoning.threshold_detection import scoring_prompts
+        return scoring_prompts(cfg["semantic_field"])
     raise ValueError("unknown class set {!r}".format(class_set))
 
 

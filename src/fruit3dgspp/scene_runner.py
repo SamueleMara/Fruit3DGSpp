@@ -6,8 +6,11 @@ Used by train_fruit3dgspp.py (repository root). Steps, in order:
   extract    frozen DINOv3 tokens (--resume)                   loopmap env
   encode     dino.txt class prompts of the fruit species        loopmap env
   lift       per-Gaussian features (--resume)                   gaussian_splatting env
-  semantic   zero-shot four-class semantic field (--resume)    gaussian_splatting env
+  semantic   four-class semantic field (--resume)               gaussian_splatting env; zero-shot, or with
+             --reference-* the detectors of one labelled registered view (detection.fruit_source reference)
   proposals  SAM proposals of the feature views (--resume)     grounded-sam2 env
+  regionfruit  fruit evidence from self-trained SAM-region decisions (region-fruit, --resume): a NEW semantic
+             field that mcm and grow then use                   gaussian_splatting env
   mcm        MCM objects (--resume)                            gaussian_splatting env
   grow       competitive region growing of the MCM cores       gaussian_splatting env
 
@@ -24,10 +27,10 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-STEPS = ("geometry", "extract", "encode", "lift", "semantic", "proposals", "mcm", "grow")
+STEPS = ("geometry", "extract", "encode", "lift", "semantic", "proposals", "regionfruit", "mcm", "grow")
 # conda environment of each step (the encoders need the modern env, SAM its own, the rasterizer the legacy one)
 STEP_ENV = {"geometry": "gs", "extract": "dino", "encode": "dino", "lift": "gs", "semantic": "gs",
-            "proposals": "sam", "mcm": "gs", "grow": "gs"}
+            "proposals": "sam", "regionfruit": "gs", "mcm": "gs", "grow": "gs"}
 DEFAULT_PYTHON = {"gs": "~/miniconda3/envs/gaussian_splatting/bin/python",
                   "dino": "~/miniconda3/envs/loopmap/bin/python",
                   "sam": "~/miniconda3/envs/grounded-sam2/bin/python"}
@@ -62,12 +65,25 @@ def step_command(step, o, ids, result_json):
     if step == "lift":
         return run + ["lift"] + cfg + base + ["--dataset", o.dataset, "--geometry", o.geometry, "--resume"] + sets
     if step == "semantic":
-        return run + ["semantic-fit"] + cfg + base + ["--dataset", o.dataset, "--geometry", o.geometry,
-                                                     "--mode", "zero-shot", "--fruit-type", o.fruit_type,
-                                                     "--resume"] + dbg + sets
+        mode = ["--mode", "zero-shot"]
+        ref_sets = []
+        if getattr(o, "reference_label", None):    # one labelled registered view (detection.fruit_source reference)
+            mode = ["--mode", "one-shot", "--reference-image", o.reference_image, "--reference-label",
+                    o.reference_label, "--reference-source", o.reference_source]
+            if o.reference_format == "binary_mask":
+                ref_sets = ["semantic_field.reference.label_format=binary_target",
+                            'semantic_field.reference.class_map=[{value: 255, class: target_fruit}, '
+                            '{value: 0, class: non_target}]']
+        sets = ["--set"] + list(o.set) + ref_sets if (o.set or ref_sets) else []
+        return run + ["semantic-fit"] + cfg + base + ["--dataset", o.dataset, "--geometry", o.geometry] + mode + [
+            "--fruit-type", o.fruit_type, "--resume"] + dbg + sets
     if step == "proposals":
         return run + ["propose-regions"] + cfg + base + ["--dataset", o.dataset, "--semantic-id", ids["semantic_id"],
                                                         "--resume"] + sets
+    if step == "regionfruit":
+        return run + ["region-fruit"] + cfg + base + ["--dataset", o.dataset, "--geometry", o.geometry,
+                                                     "--semantic-id", ids["semantic_id"], "--region-id",
+                                                     ids["region_id"], "--resume"] + sets
     if step == "mcm":
         return run + ["object-extract"] + cfg + base + ["--dataset", o.dataset, "--geometry", o.geometry,
                                                        "--backend", "mcm", "--semantic-id", ids["semantic_id"],
@@ -136,7 +152,8 @@ def run_scene(o, log_path):
                 say("geometry: already trained ({})".format(rec["reason"]))
                 summary["steps"].append(rec)
                 continue
-            need = {"proposals": ["semantic_id"], "mcm": ["semantic_id", "region_id"],
+            need = {"proposals": ["semantic_id"], "regionfruit": ["semantic_id", "region_id"],
+                    "mcm": ["semantic_id", "region_id"],
                     "grow": ["semantic_id", "object_id"]}.get(step, [])
             missing = [k for k in need if not ids.get(k)]
             if missing:
@@ -157,6 +174,8 @@ def run_scene(o, log_path):
                 ids.update({k: ids[k] or "<{} from {}>".format(k, step) for k in ids
                             if (k, step) in (("semantic_id", "semantic"), ("region_id", "proposals"),
                                              ("object_id", "mcm"))})
+                if step == "regionfruit":
+                    ids["semantic_id"] = "<semantic_id from regionfruit>"
                 continue
             t0 = time.time()
             proc = subprocess.Popen(cmd, cwd=ROOT, env=_child_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -177,7 +196,7 @@ def run_scene(o, log_path):
                     log_path))
                 break
             for k in ("semantic_id", "region_id", "object_id"):
-                if res and res.get(k) and (k != "semantic_id" or step == "semantic"):
+                if res and res.get(k) and (k != "semantic_id" or step in ("semantic", "regionfruit")):
                     ids[k] = res[k]
             say("{}: DONE in {:.0f}s{}{}".format(step, rec["seconds"], " (reused)" if res and res.get("reused") else "",
                                                 " | " + ", ".join("{} {}".format(k, v) for k, v in ids.items() if v)))
