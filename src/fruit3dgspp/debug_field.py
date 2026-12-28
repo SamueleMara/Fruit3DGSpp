@@ -327,8 +327,9 @@ def _debug_digest(payload):
 
 
 def stage_debug_field(dataset, geometry, out, cfg, semantic_id=None, object_id=None, debug_dir=None, views=None,
-                      scales=None, command=None):
-    """Run the visual debugger (module doc) -> stage entry dict (status DONE / FAILED, debug folder)."""
+                      scales=None, command=None, compare_object_id=None):
+    """Run the visual debugger (module doc) -> stage entry dict (status DONE / FAILED, debug folder).
+    compare_object_id: a second extraction of the same field shown side by side in the contrastive layer."""
     import torch
     from fruit3dgspp import pipeline as P
     from fruit3dgspp.features.encoders import VISUAL_SPACE_ID, space_scale
@@ -357,6 +358,14 @@ def stage_debug_field(dataset, geometry, out, cfg, semantic_id=None, object_id=N
                 semantic_id = orec["semantic_id"]
                 if (orec.get("geometry_hash"), orec.get("camera_hash")) != (g_hash, c_hash):
                     raise ValueError("--object-id {} was extracted on other geometry / cameras".format(object_id))
+            crec = None
+            if compare_object_id:
+                if not object_id:
+                    raise ValueError("--compare-object-id needs --object-id")
+                crec = read_json(os.path.join(objects_dir(out, compare_object_id), "objects.json"))
+                if (crec.get("geometry_hash"), crec.get("camera_hash")) != (g_hash, c_hash):
+                    raise ValueError("--compare-object-id {} was extracted on other geometry / cameras".format(
+                        compare_object_id))
             if semantic_id:
                 from fruit3dgspp.object_extraction import load_semantic
                 sem, srec = load_semantic(out, semantic_id)
@@ -372,6 +381,8 @@ def stage_debug_field(dataset, geometry, out, cfg, semantic_id=None, object_id=N
             payload = {"version": DEBUG_VERSION, "geometry_hash": g_hash, "camera_hash": c_hash,
                        "semantic_id": semantic_id, "semantic_digest": srec["input_digest"] if srec else None,
                        "object_id": object_id, "object_digest": orec["input_digest"] if orec else None,
+                       "compare_object_id": compare_object_id,
+                       "compare_digest": crec["input_digest"] if crec else None,
                        "spaces": spaces, "variants": variants, "views": [c.image_name for c, _, _ in sel],
                        "debug": {k: v for k, v in dbg.items()}, "problem_views": dbg["problem_views"]}
             debug_id = "dbg_" + _debug_digest(payload)[:10]
@@ -437,6 +448,10 @@ def stage_debug_field(dataset, geometry, out, cfg, semantic_id=None, object_id=N
                                        srec, log)
                     _instance_layer(wr, manifest, cfg, out, object_id, orec, sel, photos, gaussians, pipe, means,
                                     sem, g_hash, c_hash, log)
+                    if orec["backend"] in ("contrastive", "contrastive_mv"):
+                        from fruit3dgspp.contrastive_debug import contrastive_layer
+                        contrastive_layer(wr, manifest, cfg, out, object_id, orec, sel, photos, cams, gaussians,
+                                          pipe, means, sem, compare_object_id, log)
                 else:
                     manifest["layers"]["association"] = {"status": "UNAVAILABLE (no --object-id)"}
                     manifest["layers"]["instances"] = {"status": "UNAVAILABLE (no --object-id)"}
@@ -1005,10 +1020,13 @@ def _instance_layer(wr, manifest, cfg, out, object_id, orec, sel, photos, gaussi
         roi |= gl["eligible"].astype(bool)
     elif orec["backend"] != "mcm":
         notes.append("backend {}: no MCM cores / growth stages".format(orec["backend"]))
-    if dbg["gaussian_ply"]:
+    mcm_like = orec["backend"] in ("mcm", "mcm_grow")
+    if dbg["gaussian_ply"] and mcm_like:
         wr.column("inst_parent_core", "id", parent_cores, "instances", "parent MCM accepted core instance (-1 none)")
         wr.column("inst_reconciled_core", "id", reconciled, "instances", "reconciled core instance (-1 none)")
+    if dbg["gaussian_ply"]:
         wr.column("inst_final", "id", final, "instances", "final instance of {} (-1 none)".format(object_id))
+    if dbg["gaussian_ply"] and mcm_like:
         wr.column("inst_growth_origin", "code", origin, "instances",
                   "0 none, 1 core, 2 grown known, 3 recovered UNKNOWN, 4 merged core")
         wr.column("inst_roi", "flag", roi, "instances", "instance ROI (final members, target fruit, valid UNKNOWN, "
@@ -1055,7 +1073,10 @@ def _instance_layer(wr, manifest, cfg, out, object_id, orec, sel, photos, gaussi
     if not objs:
         notes.append("no accepted object: no OBB / centre exported (empty prediction, reported as such)")
     ia = os.path.join(mdir, "instance_affinity.npz") if mdir else None
-    if ia and os.path.isfile(ia):
+    if not mcm_like:
+        notes.append("backend {}: cores, origins, signed edges and renders are in the contrastive layer".format(
+            orec["backend"]))
+    elif ia and os.path.isfile(ia):
         from fruit3dgspp.pipeline import load_graph
         g, _ = load_graph(out, g_hash, c_hash)
         gi, gj = g["i"].astype(np.int64), g["j"].astype(np.int64)
@@ -1084,7 +1105,7 @@ def _instance_layer(wr, manifest, cfg, out, object_id, orec, sel, photos, gaussi
     else:
         notes.append("parent has no mcm/instance_affinity.npz (mcm.instance_affinity off): affinity edges not "
                      "exported")
-    if dbg["instance_renders"]:
+    if dbg["instance_renders"] and mcm_like:
         boxes = [{"center": o["observed_surface_obb"]["center"], "R": o["observed_surface_obb"]["rotation_matrix"],
                   "extent": o["observed_surface_obb"]["extent"]} for o in orec.get("objects", [])
                  if o.get("observed_surface_obb")]

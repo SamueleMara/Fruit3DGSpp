@@ -27,13 +27,16 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-STEPS = ("geometry", "extract", "encode", "lift", "semantic", "proposals", "regionfruit", "mcm", "grow", "instances")
+MV_CONFIG = os.path.join(ROOT, "configs", "fruit3dgspp", "contrastive_mv.yaml")   # step instances_mv
+STEPS = ("geometry", "extract", "encode", "lift", "semantic", "proposals", "regionfruit", "mcm", "grow", "instances",
+         "instances_mv")
 # steps run when --steps is not given: fruit instances from the contrastive backend (MCM / growing / region-fruit
 # stay selectable; on tree01 and multifruit2 dev views the contrastive instances agree better with the reference)
 DEFAULT_STEPS = ("geometry", "extract", "encode", "lift", "semantic", "proposals", "instances")
 # conda environment of each step (the encoders need the modern env, SAM its own, the rasterizer the legacy one)
 STEP_ENV = {"geometry": "gs", "extract": "dino", "encode": "dino", "lift": "gs", "semantic": "gs",
-            "proposals": "sam", "regionfruit": "gs", "mcm": "gs", "grow": "gs", "instances": "gs"}
+            "proposals": "sam", "regionfruit": "gs", "mcm": "gs", "grow": "gs", "instances": "gs",
+            "instances_mv": "gs"}
 DEFAULT_PYTHON = {"gs": "~/miniconda3/envs/gaussian_splatting/bin/python",
                   "dino": "~/miniconda3/envs/loopmap/bin/python",
                   "sam": "~/miniconda3/envs/grounded-sam2/bin/python"}
@@ -95,6 +98,12 @@ def step_command(step, o, ids, result_json):
         return run + ["object-extract"] + cfg + base + ["--dataset", o.dataset, "--geometry", o.geometry,
                                                        "--backend", "contrastive", "--semantic-id", ids["semantic_id"],
                                                        "--region-id", ids["region_id"], "--resume"] + dbg + sets
+    if step == "instances_mv":
+        # opt-in backend contrastive_mv on the embedding the instances step saved (spec: clustering-only arm E4)
+        mv = ["--set", "contrastive_mv.embedding_source=" + ids["object_id"]]
+        return run + ["object-extract", "--config", MV_CONFIG] + base + [
+            "--dataset", o.dataset, "--geometry", o.geometry, "--backend", "contrastive_mv", "--semantic-id",
+            ids["semantic_id"], "--region-id", ids["region_id"], "--resume"] + dbg + mv + sets
     if step == "grow":
         return run + ["object-extract", "--config", o.grow_config] + base + [
             "--dataset", o.dataset, "--geometry", o.geometry, "--semantic-id", ids["semantic_id"],
@@ -162,6 +171,7 @@ def run_scene(o, log_path):
                 continue
             need = {"proposals": ["semantic_id"], "regionfruit": ["semantic_id", "region_id"],
                     "mcm": ["semantic_id", "region_id"], "instances": ["semantic_id", "region_id"],
+                    "instances_mv": ["semantic_id", "region_id", "object_id"],
                     "grow": ["semantic_id", "object_id"]}.get(step, [])
             missing = [k for k in need if not ids.get(k)]
             if missing:

@@ -929,6 +929,8 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
         payload.update(_grow_payload(out, cfg, semantic_id))
     if backend == "contrastive":             # contrastive-only identity: its settings + proposal cache digest
         payload.update(_contrastive_payload(out, cfg))
+    if backend == "contrastive_mv":          # + its own settings and the embedding source file
+        payload.update(_contrastive_mv_payload(out, cfg))
     digest = _digest(payload)
     oid = object_id or "obj_{}_{}".format(backend, digest[:10])
     odir = objects_dir(out, oid)
@@ -1049,6 +1051,14 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                 inst, labels_sem, reason = cres["instance"], cres["semantic_class"], cres["reason"]
                 target = labels_sem == SC.TARGET
                 sinfo = cres["info"]
+            elif backend == "contrastive_mv":
+                # signed graph of embedding cosine, local distance and multi-view proposal evidence
+                from fruit3dgspp.reasoning import contrastive_mv as CMV
+                cres = CMV.extract_contrastive_mv_instances(dataset, out, cfg, srec, sem, cams, gaussians, pipe,
+                                                            geo["means"], g_hash, c_hash, log)
+                inst, labels_sem, reason = cres["instance"], cres["semantic_class"], cres["reason"]
+                target = labels_sem == SC.TARGET
+                sinfo = cres["info"]
             else:
                 labels_sem, reason, sinfo = OS.seeded_potts(Pf, cls, valid, nv, gi, gj, w, status, sc, log=log)
                 target = labels_sem == SC.TARGET
@@ -1072,7 +1082,7 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
         entry["reference_label_files_opened"] = ref_files
         if backend == "mcm":                 # generated artifacts, logged with hash and origin (not masks)
             entry["generated_region_files_opened"] = mres["files"]
-        if backend == "contrastive":         # generated proposal files, logged with hash and origin (not masks)
+        if backend in ("contrastive", "contrastive_mv"):   # generated proposal files with hash and origin
             entry["generated_region_files_opened"] = cres["files"]
         if backend == "mcm_grow":            # parent artifacts (generated, hashed), never masks
             entry["parent_object_id"] = parent["object_id"]
@@ -1129,6 +1139,13 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
             codes = CI.UNRESOLVED_REASONS
             np.savez(os.path.join(odir, "contrastive_features.npz"), gaussian_id=cres["fruit_idx"],
                      features=cres["features"].astype(np.float16))
+        if backend == "contrastive_mv":
+            from fruit3dgspp.reasoning import contrastive_partition as CP
+            codes = CP.REASONS
+            np.savez(os.path.join(odir, "contrastive_features.npz"), gaussian_id=cres["fruit_idx"],
+                     features=cres["features"].astype(np.float16))
+            for name, arrs in cres["arrays"].items():
+                np.savez(os.path.join(odir, name + ".npz"), **{k: v for k, v in arrs.items() if v is not None})
         if backend == "mcm_grow":
             codes = SRG.GROW_REASONS
             SRG.write_growth_diagnostics(odir, gres, geo["means"], {
@@ -1245,6 +1262,29 @@ def _contrastive_payload(out, cfg):
     return {"contrastive_instances": identity_section(cfg, "contrastive_instances"),
             "contrastive_version": CONTRASTIVE_VERSION, "region_id": cfg["mcm"]["region_id"],
             "region_digest": man["input_digest"]}
+
+
+def _contrastive_mv_payload(out, cfg):
+    """Input-digest entries of backend contrastive_mv: both instance sections, the proposal cache digest, the
+    embedding source file digest and the module versions."""
+    from fruit3dgspp.config import identity_section
+    from fruit3dgspp.reasoning import contrastive_mv as CMV
+    from fruit3dgspp.reasoning.contrastive_partition import PARTITION_VERSION
+    from fruit3dgspp.reasoning.instance_pair_evidence import EVIDENCE_VERSION
+    from fruit3dgspp.reasoning.signed_affinity import AFFINITY_VERSION
+    pay = _contrastive_payload(out, cfg)
+    mv = cfg["contrastive_mv"]
+    src = mv["embedding_source"]
+    if src:
+        d = objects_dir(out, src) if src.startswith("obj_") else CMV.embeddings_dir(out, src)
+        f = "contrastive_features.npz" if src.startswith("obj_") else "contrastive_embeddings.npz"
+        if not os.path.isfile(os.path.join(d, f)):
+            raise ValueError("contrastive_mv.embedding_source {}: {} not found".format(src, os.path.join(d, f)))
+        pay["embedding_source_sha256"] = CMV._sha256(os.path.join(d, f))
+    pay.update(contrastive_mv=identity_section(cfg, "contrastive_mv"), versions={
+        "mv": CMV.MV_VERSION, "evidence": EVIDENCE_VERSION, "affinity": AFFINITY_VERSION,
+        "partition": PARTITION_VERSION, "pairs": CMV.PAIRS_VERSION, "embedding": CMV.EMBEDDING_VERSION})
+    return pay
 
 
 def read_reference_labels_checked(srefd):

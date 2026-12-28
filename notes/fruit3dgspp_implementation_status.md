@@ -1269,3 +1269,21 @@ Scores (agreement with Grounded-SAM masks):
 - CORRECTION: the prototype's 0.829 was the best cell of a 15-setting dev grid whose neighbours were 0.50-0.71
   (r5 cos 0.5: 0.50, cos 0.8: 0.67); it overstated the method. Rerun with the same settings gives ~0.75. The F1 is
   sensitive to min_cos: the clustering rule is fragile and is the next thing to fix (also tree01 merges).
+
+## 2026-12-28: multi-view contrastive clustering backend `contrastive_mv` (opt-in, uncommitted)
+
+Spec `Fruit3DGSpp_CODEX_Multiview_Contrastive_Clustering.md`; full report with every arm, command and id:
+`notes/fruit3dgspp_multiview_clustering_report.md`.
+
+- New backend: adaptive local graph + exact multi-view SAM pair evidence + calibrated signed affinity
+  (cosine, adaptive distance, multi-view) -> signed cores, competitive growth, refinement. Arms E0-E5; E1
+  reproduces the `contrastive` baseline exactly. Debug: `debug-field --object-id X --compare-object-id Y`
+  adds the `contrastive/` layer.
+- Declared deviations (dev-selected): embedding support gate 5, EM prior shift of the costs (skipped when
+  calibration falls back), `fallback_partition: adaptive_cc` when there is no DIFFERENT evidence (lemons,
+  synthetic fixture), core prototype gate 0.3. Selection rule fixed before the matched tree01 arms were scored.
+- Test views (Grounded-SAM masks, proxy only), baseline -> pick: tree01 F1 0.270 -> 0.322 (IoU 0.476 -> 0.509),
+  multifruit2 0.684 -> 0.763 (IoU 0.750 -> 0.731), lemons 0.632 -> 0.909 (IoU 0.648 -> 0.696).
+- tree01 still merges touching apples (170 merges on dev); on tree01 alone EM with gate 0.7 was better (0.357
+  vs 0.327 dev). E5 only on multifruit2 (0.769, below E4 0.833); E6 not implemented.
+- Runner default unchanged (`instances`); step `instances_mv` runs the new backend. Tests: 368 OK, 2 skipped.

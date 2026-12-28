@@ -54,7 +54,11 @@ CHOICES = {
     ("semantic_field", "prototypes", "reduce"): ("logmeanexp", "max", "mean"),
     ("semantic_field", "head", "mode"): ("none", "token", "token_render"),
     ("object_segmentation", "backend"): ("legacy_cc", "boundary_cc", "graph_cut", "joint", "mcm", "mcm_grow",
-                                         "contrastive"),
+                                         "contrastive", "contrastive_mv"),
+    ("contrastive_mv", "partition_mode"): ("radius_cc", "adaptive_cc", "signed"),
+    ("contrastive_mv", "cost_prior"): ("balanced", "em_prior_shift"),
+    ("contrastive_mv", "fallback_partition"): ("adaptive_cc", "signed"),
+    ("contrastive_mv", "allow_unknown_expansion"): (False,),
     ("region_growth", "mode"): ("local", "geodesic"),
     ("mcm", "sam_model_type"): ("vit_h", "vit_l", "vit_b"),
     ("mcm", "observability"): ("contribution", "front_depth"),
@@ -571,6 +575,74 @@ DEFAULTS = {
         "min_object_gaussians": 20,   # smaller components stay unresolved
         "seed": 0,
     },
+    # Object-extract backend contrastive_mv (reasoning.contrastive_mv; spec
+    # Fruit3DGSpp_CODEX_Multiview_Contrastive_Clustering.md). Initial settings, not established optima.
+    "contrastive_mv": {
+        "seed": 0,
+        "embedding_source": "",       # obj_contrastive_* / emb_* artifact of the same field + proposals (train_3d off)
+        "train_3d": False,            # E5: train a new embedding with the verified multi-view pair term
+        "partition_mode": "signed",   # radius_cc (E0 / E1) | adaptive_cc (E2) | signed (E3 / E4 / E5)
+        "grow": True,                 # competitive growth from the cores (E4); false = cores + refinement (E3b)
+        "use_cosine": True,           # cues of the affinity (ablations fit a calibrator on the enabled cues only)
+        "use_spatial": True,
+        "use_multiview": True,        # also the hard cannot-links (they come from the multi-view evidence)
+        "lambda_mv": 0.1,             # weight of the pair term (train_3d)
+        "negative_margin": 0.2,       # m_neg of the DIFFERENT term
+        "mv_warmup": 0.2,             # share of the steps with the pair term off ...
+        "mv_ramp": 0.2,               # ... then a linear ramp over this share
+        "max_pairs_per_step": 4096,   # pairs of each sign drawn per step
+        "max_pairs_per_node": 32,     # cap of training pairs per node
+        "spacing_k": 12,              # neighbours of the local spacing h_i
+        "graph_k": 24,                # neighbours of the local candidate graph
+        "max_local_distance": 6.0,    # candidate cutoff on d_ij (scale-free); not a classification threshold
+        "mutual_graph": False,        # diagnostic: mutual k-NN only
+        "lifted_edges": True,         # nonlocal pairs co-observed in reliable proposals
+        "lifted_search_k": 48,        # neighbours searched for lifted candidates
+        "max_lifted_per_node": 8,
+        "max_lifted_distance": 12.0,
+        "signature_chunk": 32,        # proposal masks per transpose render
+        "observation_min_mass": 0.5,  # z_iv in pixel-equivalent compositing weight
+        "observation_min_omega": 0.05,
+        "observation_min_known": 0.5,
+        "region_min_known": 0.35,     # rendered known coverage of a reliable proposal
+        "region_min_fruit_share": 0.5,
+        "region_min_quality": 0.0,    # SAM predicted_iou x stability gate (0 = off)
+        "dominant_region_min": 0.6,
+        "negative_parent_rule": True, # no negative evidence between proposals sharing a fruit-supported parent
+        "view_bin_degrees": 15.0,
+        "evidence_alpha": 1.0,
+        "evidence_kappa": 2.0,
+        "positive_share": 0.85,       # SAME pseudo-label
+        "negative_share": 0.15,       # DIFFERENT pseudo-label
+        "min_evidence_bins": 2,
+        "min_informative_mass": 1.0,
+        "hard_min_bins": 3,           # hard cannot-link
+        "hard_max_share": 0.05,
+        "hard_max_positive_bin": 0.5,
+        "calibrate": True,
+        "calibration_l2": 0.01,
+        "cost_prior": "balanced",     # balanced (spec: class-balanced fit, c = logit A) | em_prior_shift (declared
+                                      # variant: c + log(pi / (1 - pi)) with pi the EM edge prior of the scene)
+        "fallback_partition": "adaptive_cc",  # partition when calibration falls back (no DIFFERENT pseudo-labels):
+                                      # adaptive_cc (arm E2 on the same graph) | signed (bootstrap coefficients);
+                                      # chosen on lemons dev + the synthetic fixture, where signed cut fruits apart
+        "calibration_blocks": 8,      # contiguous runs of sorted views alternating between the A / B blocks
+        "calibration_min_examples": 50,
+        "calibration_min_anchors": 10,
+        "calibration_max_examples_per_node": 20,
+        "core_min_affinity": 0.85,
+        "core_min_positive_fraction": 0.8,
+        "core_min_prototype_cosine": 0.7,
+        "min_core_gaussians": 8,
+        "grow_min_affinity": 0.65,
+        "grow_margin": 0.10,
+        "grow_max_passes": 20,
+        "refine_max_sweeps": 5,
+        "split_min_repulsive_fraction": 0.10,
+        "min_object_gaussians": 20,
+        "embedding_min_support": 5.0, # sum_v z_iv below this: cosine unknown (node attached after the partition)
+        "allow_unknown_expansion": False,   # E6: not implemented (only false is accepted)
+    },
     # Visual debugger (command debug-field, fruit3dgspp.debug_field). Never part of an artifact id.
     "debug": {
         "view_count": 3,              # evenly spaced feature views (sorted names); `--debug-views all` / names
@@ -586,6 +658,8 @@ DEFAULTS = {
         "semantic_renders": True,
         "association_renders": True,
         "instance_renders": True,
+        "contrastive_pairs": 3,       # contrastive layer: touching final-instance pairs (most local edges) shown
+        "instance_problem_views": 2,  # contrastive layer: + views with the most unresolved fruit centres in view
         "gaussian_ply": True,         # gaussians_debug.ply: checkpoint 3DGS records + one column per debug layer
         "native_gaussian_subsets": False,  # also fruit / leaf / wood / foreground 3DGS subsets (storage)
         "palette": {"target_fruit": [255, 200, 0], "leaf": [0, 180, 70], "wood": [145, 85, 40],
@@ -881,6 +955,7 @@ def validate(cfg):
     _validate_region_fruit(cfg["region_fruit"])
     _validate_region_growth(cfg["region_growth"])
     _validate_contrastive(cfg["contrastive_instances"])
+    _validate_contrastive_mv(cfg["contrastive_mv"])
     if cfg["features"]["compression"] == "pca" and cfg["features"]["compression_dim"] < 1:
         raise ValueError("features.compression_dim must be >= 1 for PCA")
     return cfg
@@ -1014,6 +1089,41 @@ def identity_section(cfg, section, values=None):
         if k in sec and sec[k] == v:
             del sec[k]
     return sec
+
+
+def _validate_contrastive_mv(mv):
+    """Ranges and interactions of the contrastive_mv section."""
+    ints = {"spacing_k": 1, "graph_k": 1, "lifted_search_k": 2, "max_lifted_per_node": 0, "signature_chunk": 1,
+            "min_evidence_bins": 1, "hard_min_bins": 1, "calibration_blocks": 2, "calibration_min_examples": 1,
+            "calibration_min_anchors": 1, "calibration_max_examples_per_node": 1, "min_core_gaussians": 1,
+            "grow_max_passes": 0, "refine_max_sweeps": 0, "min_object_gaussians": 1, "max_pairs_per_step": 1,
+            "max_pairs_per_node": 1, "seed": 0}
+    bad = [k for k, lo in ints.items() if not (_is_int(mv[k]) and mv[k] >= lo)]
+    if _is_int(mv["signature_chunk"]) and mv["signature_chunk"] > 64:
+        bad.append("signature_chunk (<= 64)")
+    fr = ("observation_min_omega", "observation_min_known", "region_min_known", "region_min_fruit_share",
+          "region_min_quality", "dominant_region_min", "positive_share", "negative_share", "hard_max_share",
+          "hard_max_positive_bin", "core_min_affinity", "core_min_positive_fraction", "grow_min_affinity",
+          "split_min_repulsive_fraction", "mv_warmup", "mv_ramp")
+    bad += [k for k in fr if not 0.0 <= mv[k] <= 1.0]
+    bad += [k for k in ("max_local_distance", "max_lifted_distance", "view_bin_degrees", "evidence_alpha",
+                        "evidence_kappa") if not mv[k] > 0]
+    bad += [k for k in ("observation_min_mass", "min_informative_mass", "calibration_l2", "lambda_mv",
+                        "negative_margin", "grow_margin", "embedding_min_support") if not mv[k] >= 0]
+    if not -1.0 <= mv["core_min_prototype_cosine"] <= 1.0:
+        bad.append("core_min_prototype_cosine")
+    if mv["negative_share"] >= mv["positive_share"]:
+        bad.append("negative_share < positive_share")
+    if mv["max_lifted_distance"] < mv["max_local_distance"]:
+        bad.append("max_lifted_distance >= max_local_distance")
+    if mv["mv_warmup"] + mv["mv_ramp"] > 1.0:
+        bad.append("mv_warmup + mv_ramp <= 1")
+    if not (mv["use_cosine"] or mv["use_spatial"] or mv["use_multiview"]) and mv["partition_mode"] == "signed":
+        bad.append("signed partition needs at least one enabled cue")
+    if mv["train_3d"] and mv["embedding_source"]:
+        bad.append("train_3d trains its own embedding: embedding_source must be empty")
+    if bad:
+        raise ValueError("contrastive_mv settings out of range: {}".format(", ".join(sorted(set(bad)))))
 
 
 def _validate_contrastive(ci):

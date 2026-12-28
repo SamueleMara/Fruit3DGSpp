@@ -77,11 +77,47 @@ def sample_pairs(labels, n_pos, n_neg, gen):
     return pos, wp, neg, labels[neg] != labels[:, None]
 
 
-def train_features(cams, gaussians, pipe, pools, fruit_idx, knn_idx, cc, log=print):
+def pair_loss(En, pt, gen):
+    """Verified multi-view pair term of backend contrastive_mv (spec 6.1) on unit embeddings En [N, D].
+
+    pt: dict pos_i / pos_j / pos_w, neg_i / neg_j / neg_w (CUDA tensors of Gaussian ids and confidences),
+    margin, max_pairs. Up to max_pairs pairs of each sign are drawn without replacement per call;
+    L_pos = weighted mean (1 - c), L_neg = weighted mean max(0, c - margin)^2, L = (L_pos + L_neg) / 2.
+    Returns (L, mean positive cosine, mean negative cosine).
+    """
+    import torch
+
+    def draw(n):
+        """Indices of up to max_pairs pairs out of n, without replacement."""
+        return torch.randperm(n, generator=gen, device=En.device)[:int(pt["max_pairs"])]
+    a = draw(len(pt["pos_i"]))
+    b = draw(len(pt["neg_i"]))
+    cp = (En[pt["pos_i"][a]] * En[pt["pos_j"][a]]).sum(1)
+    cn = (En[pt["neg_i"][b]] * En[pt["neg_j"][b]]).sum(1)
+    wp, wn = pt["pos_w"][a], pt["neg_w"][b]
+    lp = (wp * (1.0 - cp)).sum() / wp.sum().clamp_min(1e-12)
+    ln = (wn * torch.relu(cn - float(pt["margin"])) ** 2).sum() / wn.sum().clamp_min(1e-12)
+    return 0.5 * (lp + ln), float(cp.mean()), float(cn.mean())
+
+
+def pair_weight_schedule(step, steps, lam, warmup, ramp):
+    """lambda_mv at a step: 0 for the first warmup share of the steps, linear ramp over the next ramp share, then
+    lam (spec 6.1 warm-up)."""
+    t = step / float(max(steps, 1))
+    if t < warmup:
+        return 0.0
+    if ramp <= 0 or t >= warmup + ramp:
+        return float(lam)
+    return float(lam) * (t - warmup) / ramp
+
+
+def train_features(cams, gaussians, pipe, pools, fruit_idx, knn_idx, cc, log=print, pair_term=None):
     """Optimise the per-Gaussian unit features e [N, D] (see the module docstring) -> (E numpy, history dict).
 
     pools: per camera (pixel index, label) from sample_pixel_pool; fruit_idx [F] and knn_idx [F, k] Gaussian ids
-    of the 3D term; cc: contrastive_instances config.
+    of the 3D term; cc: contrastive_instances config. pair_term (backend contrastive_mv, optional): pair_loss
+    inputs plus lam / warmup / ramp of pair_weight_schedule; None leaves the training exactly as before (no
+    extra random draws).
     """
     import torch
     from gaussian_renderer import render_feature_field
@@ -114,17 +150,37 @@ def train_features(cams, gaussians, pipe, pools, fruit_idx, knn_idx, cc, log=pri
         if float(cc["lambda_3d"]) > 0 and len(fruit_idx):
             b = torch.randint(0, len(fruit_idx), (min(8192, len(fruit_idx)),), generator=gen, device="cuda")
             l3 = (1.0 - (En[fi[b]][:, None, :] * En[fj[b]]).sum(-1)).mean()
+        total = loss + float(cc["lambda_3d"]) * l3
+        lmv, cpos, cneg, lam_t = 0.0, float("nan"), float("nan"), 0.0
+        if pair_term is not None:
+            lam_t = pair_weight_schedule(s, steps, pair_term["lam"], pair_term["warmup"], pair_term["ramp"])
+            if lam_t > 0:
+                lmv_t, cpos, cneg = pair_loss(En, pair_term, gen)
+                total = total + lam_t * lmv_t
+                lmv = float(lmv_t)
         opt.zero_grad(set_to_none=True)
-        (loss + float(cc["lambda_3d"]) * l3).backward()
+        total.backward()
+        gnorm = float(E.grad.norm()) if pair_term is not None and E.grad is not None else float("nan")
         opt.step()
-        hist.append((float(loss), float(l3)))
+        hist.append((float(loss), float(l3), lmv, lam_t, cpos, cneg, gnorm))
         if (s + 1) % every == 0 or s + 1 == steps:
             h = np.array(hist[-every:])
-            log("[contrastive] step {}/{}: contrastive loss {:.4f}, 3d {:.4f}, {:.0f} s".format(
-                s + 1, steps, h[:, 0].mean(), h[:, 1].mean(), time.time() - t0))
+            msg = "[contrastive] step {}/{}: contrastive loss {:.4f}, 3d {:.4f}".format(
+                s + 1, steps, h[:, 0].mean(), h[:, 1].mean())
+            if pair_term is not None:
+                msg += ", pair loss {:.4f} (lambda {:.3f}, cos same {:.3f} / different {:.3f}, grad {:.3g})".format(
+                    h[:, 2].mean(), h[-1, 3], np.nanmean(h[:, 4]) if np.isfinite(h[:, 4]).any() else float("nan"),
+                    np.nanmean(h[:, 5]) if np.isfinite(h[:, 5]).any() else float("nan"), np.nanmean(h[:, 6]))
+            log(msg + ", {:.0f} s".format(time.time() - t0))
     H = np.array(hist)
     rec = {"steps": steps, "seconds": round(time.time() - t0, 1),
            "loss_first_tenth": float(H[:every, 0].mean()), "loss_last_tenth": float(H[-every:, 0].mean())}
+    if pair_term is not None:
+        on = H[:, 3] > 0
+        rec["pair_term"] = {"steps_active": int(on.sum()),
+                            "pair_loss_first_active_tenth": float(H[on][:max(1, on.sum() // 10), 2].mean())
+                            if on.any() else None,
+                            "pair_loss_last_tenth": float(H[-every:, 2].mean()) if on.any() else None}
     return torch.nn.functional.normalize(E.detach(), dim=1).cpu().numpy(), rec
 
 
@@ -167,27 +223,13 @@ def cluster_instances(means, fruit, E, radius_nn_multiple, min_cos, min_size):
                   "components": int(k), "objects": int(big.size), "assigned_gaussians": int((inst >= 0).sum())}
 
 
-def extract_contrastive_instances(dataset, out, cfg, srec, sem, cams, gaussians, pipe, means, log=print):
-    """Backend "contrastive" of object-extract.
-
-    Proposals: cfg mcm.region_id (the hash-checked propose-regions cache MCM reads; checked against the semantic
-    field's views and the dataset image bytes). Returns dict instance [N], semantic_class [N] (the field's,
-    unchanged), reason [N] (UNRESOLVED_REASONS: 1 = fruit Gaussian in a component below min_object_gaussians),
-    features [F, D] and fruit_idx [F] of the target-fruit Gaussians, info, files (proposal files opened).
-    """
+def label_pools(cams, gaussians, pipe, rdir, man, cls, valid, cc):
+    """Per-camera (pixel index, proposal label) training pools of the smallest-wins proposal labels, and the
+    proposal file records (hash-checked cache reads). One seeded generator (cc seed) runs over the views in order."""
     from fruit3dgspp.debug_field import class_render
     from fruit3dgspp.features import mcm_regions as MR
     from fruit3dgspp.progress import progress
     from fruit3dgspp.reasoning import semantic_classes as SC
-    from scipy.spatial import cKDTree
-    cc = cfg["contrastive_instances"]
-    region_id = cfg["mcm"]["region_id"]
-    if not region_id:
-        raise ValueError("object-extract with backend contrastive needs proposals: --region-id <reg_id> | latest")
-    rdir, man = MR.load_regions(out, region_id)
-    MR.check_regions(man, srec, [c.image_name for c in cams], dataset)
-    cls, valid = sem["class"].astype(np.int64), sem["valid"].astype(bool)
-    fruit = valid & (cls == SC.TARGET)
     rng = np.random.default_rng(int(cc["seed"]))
     pools, files = [], []
     for cam in progress(cams, "[contrastive] proposal label pools", unit="view"):
@@ -198,15 +240,41 @@ def extract_contrastive_instances(dataset, out, cfg, srec, sem, cams, gaussians,
         cmap, _ = class_render(cam, gaussians, pipe, cls, valid, 0.05)
         pools.append(sample_pixel_pool(lab, cmap == SC.TARGET, int(cc["pool"]), float(cc["fruit_share"]), rng))
         files.append(frec)
+    return pools, files
+
+
+def fruit_knn(means, fidx, k):
+    """[F, k] Gaussian ids of the k nearest fruit Gaussians of each fruit Gaussian (input of the lambda_3d term)."""
+    from scipy.spatial import cKDTree
+    if fidx.size > k:
+        pts = np.asarray(means, np.float64)[fidx]
+        return fidx[cKDTree(pts).query(pts, k=k + 1)[1][:, 1:]]
+    return np.zeros((fidx.size, k), np.int64) + (fidx[:1] if fidx.size else 0)
+
+
+def extract_contrastive_instances(dataset, out, cfg, srec, sem, cams, gaussians, pipe, means, log=print):
+    """Backend "contrastive" of object-extract.
+
+    Proposals: cfg mcm.region_id (the hash-checked propose-regions cache MCM reads; checked against the semantic
+    field's views and the dataset image bytes). Returns dict instance [N], semantic_class [N] (the field's,
+    unchanged), reason [N] (UNRESOLVED_REASONS: 1 = fruit Gaussian in a component below min_object_gaussians),
+    features [F, D] and fruit_idx [F] of the target-fruit Gaussians, info, files (proposal files opened).
+    """
+    from fruit3dgspp.features import mcm_regions as MR
+    from fruit3dgspp.reasoning import semantic_classes as SC
+    cc = cfg["contrastive_instances"]
+    region_id = cfg["mcm"]["region_id"]
+    if not region_id:
+        raise ValueError("object-extract with backend contrastive needs proposals: --region-id <reg_id> | latest")
+    rdir, man = MR.load_regions(out, region_id)
+    MR.check_regions(man, srec, [c.image_name for c in cams], dataset)
+    cls, valid = sem["class"].astype(np.int64), sem["valid"].astype(bool)
+    fruit = valid & (cls == SC.TARGET)
+    pools, files = label_pools(cams, gaussians, pipe, rdir, man, cls, valid, cc)
     log("[contrastive] {} views, labelled pixels per view median {}, {} target-fruit Gaussians".format(
         len(cams), int(np.median([len(p[0]) for p in pools])), int(fruit.sum())))
     fidx = np.nonzero(fruit)[0]
-    k = int(cc["knn"])
-    if fidx.size > k:
-        nk = cKDTree(np.asarray(means, np.float64)[fidx]).query(np.asarray(means, np.float64)[fidx], k=k + 1)[1]
-        knn = fidx[nk[:, 1:]]
-    else:
-        knn = np.zeros((fidx.size, k), np.int64) + (fidx[:1] if fidx.size else 0)
+    knn = fruit_knn(means, fidx, int(cc["knn"]))
     E, trec = train_features(cams, gaussians, pipe, pools, fidx, knn, cc, log=log)
     inst, cinfo = cluster_instances(means, fruit, E, cc["radius_nn_multiple"], cc["min_cos"],
                                     cc["min_object_gaussians"])

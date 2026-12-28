@@ -40,7 +40,9 @@ Stages and the environment each runs in (see notes/fruit3dgspp_implementation_st
                              (competitive region growing of the mcm cores over the stored surface graph), or
                              object-extract --backend contrastive --region-id <id> (per-Gaussian instance features
                              trained contrastively on the proposals of every view, then 3D clustering; settings:
-                             contrastive_instances)
+                             contrastive_instances), or --backend contrastive_mv --region-id <id> (opt-in signed
+                             graph of embedding cosine, local 3D distance and multi-view proposal evidence;
+                             settings contrastive_mv, configs/fruit3dgspp/contrastive_mv.yaml)
   region-fruit       legacy  new semantic field whose fruit evidence comes from the SAM regions of --region-id,
                              classified by a logistic regression self-trained on the text scores of --semantic-id
                              (pseudo labels, annotation-free) and lifted onto the Gaussians -> <out>/semantics/
@@ -161,12 +163,13 @@ def parse_args(argv=None):
                    "annotations (default: unverified)")
     p.add_argument("--semantic-id", help="semantic-fit: id to assign; object-extract / propose-regions: the semantic "
                    "field to use (id or `latest`); evaluate-3d: restricts --object-id latest to this field")
-    p.add_argument("--region-id", help="object-extract (backend mcm): propose-regions cache to use (id or `latest`, "
-                   "sets mcm.region_id)")
+    p.add_argument("--region-id", help="object-extract (backend mcm / contrastive / contrastive_mv): propose-regions "
+                   "cache to use (id or `latest`, sets mcm.region_id)")
     p.add_argument("--seed-object-id", help="object-extract (backend mcm_grow): the finished mcm extraction whose "
                    "objects are grown (id or `latest`, sets region_growth.seed_object_id)")
     p.add_argument("--backend", help="object-extract: segmentation backend (sets object_segmentation.backend: "
-                   "legacy_cc | boundary_cc | graph_cut | joint | mcm | mcm_grow | contrastive); evaluate-3d: "
+                   "legacy_cc | boundary_cc | graph_cut | joint | mcm | mcm_grow | contrastive | contrastive_mv); "
+                   "evaluate-3d: "
                    "restricts --object-id latest")
     p.add_argument("--object-id", help="object-extract: id to assign; evaluate-3d: the extraction (id or `latest`)")
     p.add_argument("--reference-3d", help="evaluate-3d: independent 3D reference folder (evaluation.load_gt layout)")
@@ -175,6 +178,8 @@ def parse_args(argv=None):
     p.add_argument("--debug-views", help="debug-field: number of evenly spaced feature views (default "
                    "debug.view_count), `all`, or comma-separated image names")
     p.add_argument("--debug-dir", help="debug-field: parent folder of the debug output (default <out>/debug)")
+    p.add_argument("--compare-object-id", help="debug-field: a second extraction (id) shown side by side with "
+                   "--object-id in the contrastive layer (e.g. the baseline)")
     p.add_argument("--views", type=int, default=4, help="cameras rendered by visualize")
     p.add_argument("--partition", help="visualize: also draw <out>/partitions/<name> (e.g. direct or a field id)")
     p.add_argument("--device", help="override features.device and execution.device")
@@ -277,9 +282,9 @@ def main(argv=None):
     overrides += resolve_ids(args)
     cfg = load_config(args.config, overrides)
     if args.region_id and args.command == "object-extract" and \
-            cfg["object_segmentation"]["backend"] not in ("mcm", "contrastive"):
-        raise SystemExit("--region-id is used only by object-extract with backend mcm / contrastive (config backend: "
-                         "{})".format(
+            cfg["object_segmentation"]["backend"] not in ("mcm", "contrastive", "contrastive_mv"):
+        raise SystemExit("--region-id is used only by object-extract with backend mcm / contrastive / contrastive_mv "
+                         "(config backend: {})".format(
             cfg["object_segmentation"]["backend"]))
     if args.seed_object_id and cfg["object_segmentation"]["backend"] != "mcm_grow":
         raise SystemExit("--seed-object-id is used only by object-extract with backend mcm_grow (config backend: "
@@ -342,7 +347,8 @@ def main(argv=None):
         except ValueError:
             raise SystemExit("--debug-scales must be comma-separated integers, e.g. 1,4")
         res = stage_debug_field(args.dataset, args.geometry, args.out, cfg, args.semantic_id, args.object_id,
-                                args.debug_dir, args.debug_views, scales, command=" ".join(sys.argv))
+                                args.debug_dir, args.debug_views, scales, command=" ".join(sys.argv),
+                                compare_object_id=args.compare_object_id)
     elif args.command == "encode-image-prompt":
         res = P.stage_encode_image_prompt(args.out, cfg, args.prompt_image, args.prompt_mask, args.image_prompt)
     elif args.command == "encode-text":
