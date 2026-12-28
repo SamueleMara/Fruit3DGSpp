@@ -3,7 +3,8 @@
 Stages and the environment each runs in (see notes/fruit3dgspp_implementation_status.md):
 
   inspect            legacy  record checkpoint, cameras, hashes
-  extract            modern  dense DINOv3 (+ dino.txt) features -> <out>/features   (+ tiled local scales: features.scales)
+  extract            modern  dense DINOv3 (+ dino.txt) features -> <out>/features
+                             (+ tiled local scales: features.scales)
   encode-text        modern  dino.txt text embeddings for a query -> <out>/text
   encode-classes     modern  verbatim dino.txt embeddings of a class set's prompt families -> <out>/text
                              (--class-set semantic_debugger [default] | semantic_field [+ --fruit-type])
@@ -36,7 +37,10 @@ Stages and the environment each runs in (see notes/fruit3dgspp_implementation_st
                              mcm.sam_repo) -> <out>/regions/<id>; then object-extract --backend mcm
                              --region-id <id> (proposal-assisted, annotation-free; not mask-free); then
                              optionally object-extract --backend mcm_grow --seed-object-id <obj_mcm id>
-                             (competitive region growing of the mcm cores over the stored surface graph)
+                             (competitive region growing of the mcm cores over the stored surface graph), or
+                             object-extract --backend contrastive --region-id <id> (per-Gaussian instance features
+                             trained contrastively on the proposals of every view, then 3D clustering; settings:
+                             contrastive_instances)
   region-fruit       legacy  new semantic field whose fruit evidence comes from the SAM regions of --region-id,
                              classified by a logistic regression self-trained on the text scores of --semantic-id
                              (pseudo labels, annotation-free) and lifted onto the Gaussians -> <out>/semantics/
@@ -52,8 +56,8 @@ Stages and the environment each runs in (see notes/fruit3dgspp_implementation_st
   run                legacy  lift -> [optimize] -> [compress] -> query -> instances -> visualize
                              (features and text embeddings must exist; optional stages only when enabled)
 
-Artifact ids: --semantic-id / --region-id / --seed-object-id / --object-id accept `latest` wherever they name an EXISTING
-artifact (the newest finished one in --out; regions: covering the field's feature views; evaluate-3d objects:
+Artifact ids: --semantic-id / --region-id / --seed-object-id / --object-id accept `latest` wherever they name an
+EXISTING artifact (the newest finished one in --out; regions: covering the field's feature views; evaluate-3d objects:
 of --semantic-id / --backend when given; --seed-object-id: the newest mcm extraction of --semantic-id).
 The chosen id is printed to stderr.
 
@@ -96,12 +100,14 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 sys.path.insert(0, ROOT)
 
-COMMANDS = ["inspect", "extract", "encode-text", "lift", "observe", "build-graph", "mine-pairs", "train-field", "partition", "optimize-features", "compress", "query", "instances",
+COMMANDS = ["inspect", "extract", "encode-text", "lift", "observe", "build-graph", "mine-pairs", "train-field",
+            "partition", "optimize-features", "compress", "query", "instances",
             "visualize", "evaluate", "run", "encode-classes", "semantic-debug", "encode-image-prompt",
             "semantic-fit", "object-extract", "evaluate-3d", "propose-regions", "debug-field", "region-fruit"]
 NEEDS = {"inspect": ("dataset", "geometry"), "extract": ("dataset",), "encode-text": ("prompt",),
          "lift": ("dataset", "geometry"), "observe": ("dataset", "geometry"), "build-graph": ("dataset", "geometry"),
-         "mine-pairs": (), "train-field": (), "partition": (), "optimize-features": ("dataset", "geometry"), "compress": (),
+         "mine-pairs": (), "train-field": (), "partition": (), "optimize-features": ("dataset", "geometry"),
+         "compress": (),
          "query": ("dataset", "geometry"),          # + text labels or --image-prompt (checked in main)
          "instances": ("dataset", "geometry", "query_id"), "visualize": ("dataset", "geometry"),
          "evaluate": ("dataset", "geometry", "query_id", "ground_truth"),
@@ -117,6 +123,7 @@ LIFTED_VARIANTS = ("direct", "optimized", "distilled")
 
 
 def parse_args(argv=None):
+    """Parse the stage command line (command, config, overrides, inputs and outputs)."""
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=COMMANDS)
     p.add_argument("--config", default=os.path.join(ROOT, "configs", "fruit3dgspp", "default.yaml"))
@@ -147,7 +154,8 @@ def parse_args(argv=None):
                    "labelled reference (registered view: prototypes + head + rendered loss; other image: prototypes "
                    "+ token head only)")
     p.add_argument("--reference-image", help="semantic-fit one-shot: the labelled image")
-    p.add_argument("--reference-label", help="semantic-fit one-shot: its label image (semantic_field.reference.class_map)")
+    p.add_argument("--reference-label",
+                   help="semantic-fit one-shot: its label image (semantic_field.reference.class_map)")
     p.add_argument("--reference-source", help="semantic-fit one-shot: who / what produced the labels (recorded)")
     p.add_argument("--reference-verified", action="store_true", help="semantic-fit: the labels are checked human "
                    "annotations (default: unverified)")
@@ -158,8 +166,8 @@ def parse_args(argv=None):
     p.add_argument("--seed-object-id", help="object-extract (backend mcm_grow): the finished mcm extraction whose "
                    "objects are grown (id or `latest`, sets region_growth.seed_object_id)")
     p.add_argument("--backend", help="object-extract: segmentation backend (sets object_segmentation.backend: "
-                   "legacy_cc | boundary_cc | graph_cut | joint | mcm | mcm_grow); evaluate-3d: restricts "
-                   "--object-id latest")
+                   "legacy_cc | boundary_cc | graph_cut | joint | mcm | mcm_grow | contrastive); evaluate-3d: "
+                   "restricts --object-id latest")
     p.add_argument("--object-id", help="object-extract: id to assign; evaluate-3d: the extraction (id or `latest`)")
     p.add_argument("--reference-3d", help="evaluate-3d: independent 3D reference folder (evaluation.load_gt layout)")
     p.add_argument("--debug-scales", help="debug-field: comma-separated feature scales, e.g. 1,4 (default "
@@ -246,6 +254,7 @@ def resolve_ids(args):
 
 
 def main(argv=None):
+    """Load the config with overrides, run the requested stage and return its exit code."""
     args = parse_args(argv)
     from fruit3dgspp.config import load_config
     overrides = [o for group in args.set for o in group]   # --set may be given several times
@@ -267,8 +276,10 @@ def main(argv=None):
         overrides = semantic_fit_overrides(args, overrides)
     overrides += resolve_ids(args)
     cfg = load_config(args.config, overrides)
-    if args.region_id and args.command == "object-extract" and cfg["object_segmentation"]["backend"] != "mcm":
-        raise SystemExit("--region-id is used only by object-extract with backend mcm (config backend: {})".format(
+    if args.region_id and args.command == "object-extract" and \
+            cfg["object_segmentation"]["backend"] not in ("mcm", "contrastive"):
+        raise SystemExit("--region-id is used only by object-extract with backend mcm / contrastive (config backend: "
+                         "{})".format(
             cfg["object_segmentation"]["backend"]))
     if args.seed_object_id and cfg["object_segmentation"]["backend"] != "mcm_grow":
         raise SystemExit("--seed-object-id is used only by object-extract with backend mcm_grow (config backend: "

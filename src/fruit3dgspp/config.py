@@ -3,8 +3,8 @@
 Every option has a documented default in DEFAULTS; a YAML file may set any
 subset. Unknown keys, wrong types and unsupported values raise ValueError (no
 silent fallback). Frozen-camera / frozen-geometry / frozen-encoder contracts
-are options that only accept true, so a config cannot switch them off. Numerical values are initial experimental settings, not
-established optima. The resolved configuration is stored with every output.
+are options that only accept true, so a config cannot switch them off. Numerical values are initial experimental
+settings, not established optima. The resolved configuration is stored with every output.
 """
 
 import copy
@@ -53,7 +53,8 @@ CHOICES = {
     ("semantic_field", "reference", "label_format"): ("indexed_png", "binary_target"),
     ("semantic_field", "prototypes", "reduce"): ("logmeanexp", "max", "mean"),
     ("semantic_field", "head", "mode"): ("none", "token", "token_render"),
-    ("object_segmentation", "backend"): ("legacy_cc", "boundary_cc", "graph_cut", "joint", "mcm", "mcm_grow"),
+    ("object_segmentation", "backend"): ("legacy_cc", "boundary_cc", "graph_cut", "joint", "mcm", "mcm_grow",
+                                         "contrastive"),
     ("region_growth", "mode"): ("local", "geodesic"),
     ("mcm", "sam_model_type"): ("vit_h", "vit_l", "vit_b"),
     ("mcm", "observability"): ("contribution", "front_depth"),
@@ -491,7 +492,8 @@ DEFAULTS = {
         "reference_boundary": True,   # registered reference labels add the "ref" cue on reference-visible edges
     },
     "object_segmentation": {
-        "backend": "graph_cut",       # legacy_cc | boundary_cc (P6a) | graph_cut (P6b) | joint (P7) | mcm / mcm_grow (opt-in)
+        # legacy_cc | boundary_cc (P6a) | graph_cut (P6b) | joint (P7) | mcm / mcm_grow / contrastive (opt-in)
+        "backend": "graph_cut",
         "lambda": 1.0,                # Potts weight on the affinity
         "half_views": 2.0,            # reliability r = n / (n + half_views)
         "p_floor": 1e-4,
@@ -549,6 +551,25 @@ DEFAULTS = {
         "unknown_min_views": 2,
         "unknown_target_margin": 0.05,    # max_c P - P(target) at most this (target top or near-top)
         "unknown_max_hops": 1,            # recovery rounds (each only from known members of the previous rounds)
+    },
+    # 3D contrastive instance features from the SAM proposal cache (reasoning.contrastive_instances, object-extract
+    # backend contrastive; proposals: mcm.region_id). Settings chosen on dev views of tree01 / multifruit2.
+    "contrastive_instances": {
+        "dim": 16,                    # feature dimension D of the per-Gaussian unit vector
+        "steps": 4000,                # optimisation steps, one random feature view each
+        "lr": 0.01,                   # Adam learning rate
+        "tau": 0.1,                   # InfoNCE temperature
+        "pixels": 4096,               # sampled pixels per step
+        "positives": 8,               # same-proposal partners per pixel
+        "negatives": 256,             # other-proposal partners per pixel
+        "pool": 60000,                # labelled pixels pre-sampled per view
+        "fruit_share": 0.7,           # share of the pool on pixels rendered as target fruit
+        "lambda_3d": 0.0,             # weight of the 3D k-NN feature agreement of fruit Gaussians (0 = off)
+        "knn": 6,                     # neighbours of the 3D term
+        "radius_nn_multiple": 5.0,    # link radius = this x median nearest-neighbour distance of fruit Gaussians
+        "min_cos": 0.7,               # feature agreement a link needs
+        "min_object_gaussians": 20,   # smaller components stay unresolved
+        "seed": 0,
     },
     # Visual debugger (command debug-field, fruit3dgspp.debug_field). Never part of an artifact id.
     "debug": {
@@ -737,6 +758,7 @@ def _merge(base, update, path=()):
 
 
 def _check_types(cfg, ref, path=()):
+    """Raise when a value's type differs from the default's at the same key (recursing into sections)."""
     for k, v in cfg.items():
         r = ref[k]
         p = ".".join(path + (k,))
@@ -756,6 +778,7 @@ def _check_types(cfg, ref, path=()):
 
 
 def _get(cfg, key):
+    """Value at the nested key tuple, e.g. ('mcm', 'region_id')."""
     for k in key:
         cfg = cfg[k]
     return cfg
@@ -803,8 +826,9 @@ def validate(cfg):
         raise ValueError("visual_prompt.classes need distinct names (rest_label not among them)")
     if vp["target"] not in names + ([vp["rest_label"]] if vp["rest_label"] else []):
         raise ValueError("visual_prompt.target {!r} is not a class".format(vp["target"]))
-    if not 0.0 < vp["min_purity"] <= 1.0 or not 0.0 < vp["other_min_purity"] <= 1.0 or vp["target_prototypes"] < 1 or vp["other_prototypes"] < 1 \
-            or vp["kmeans_iters"] < 1 or any(isinstance(v, bool) or not isinstance(v, int) for v in vp["ignore_values"]):
+    if not 0.0 < vp["min_purity"] <= 1.0 or not 0.0 < vp["other_min_purity"] <= 1.0 \
+            or vp["target_prototypes"] < 1 or vp["other_prototypes"] < 1 or vp["kmeans_iters"] < 1 \
+            or any(not _is_int(v) for v in vp["ignore_values"]):
         raise ValueError("visual_prompt: min_purity in (0, 1], prototype counts and kmeans_iters >= 1, "
                          "ignore_values integers")
     sf = cfg["semantic_field"]
@@ -856,12 +880,14 @@ def validate(cfg):
     _validate_mcm(cfg["mcm"])
     _validate_region_fruit(cfg["region_fruit"])
     _validate_region_growth(cfg["region_growth"])
+    _validate_contrastive(cfg["contrastive_instances"])
     if cfg["features"]["compression"] == "pca" and cfg["features"]["compression_dim"] < 1:
         raise ValueError("features.compression_dim must be >= 1 for PCA")
     return cfg
 
 
 def _is_int(v):
+    """True for a Python int that is not a bool (YAML true/false must not pass as 1/0)."""
     return isinstance(v, int) and not isinstance(v, bool)
 
 
@@ -990,25 +1016,36 @@ def identity_section(cfg, section, values=None):
     return sec
 
 
+def _validate_contrastive(ci):
+    """Ranges of the contrastive_instances section."""
+    bad = [k for k in ("dim", "steps", "positives", "negatives", "pool", "knn", "min_object_gaussians")
+           if not (_is_int(ci[k]) and ci[k] >= 1)]
+    bad += [k for k, low in (("pixels", 2), ("seed", 0)) if not (_is_int(ci[k]) and ci[k] >= low)]
+    bad += [k for k in ("lr", "tau", "radius_nn_multiple") if not ci[k] > 0]
+    bad += [k for k in ("fruit_share",) if not 0.0 <= ci[k] <= 1.0]
+    bad += [k for k in ("lambda_3d",) if not ci[k] >= 0]
+    bad += [k for k in ("min_cos",) if not -1.0 <= ci[k] <= 1.0]
+    if bad:
+        raise ValueError("contrastive_instances settings out of range: {}".format(", ".join(sorted(set(bad)))))
+
+
 def _validate_region_growth(rg):
     """Ranges of the region_growth section; switches not implemented in this version are refused."""
-    def is_int(v):
-        return isinstance(v, int) and not isinstance(v, bool)
     bad = [k for k in ("max_relative_gap", "sigma_spatial", "sigma_dino", "sigma_mahalanobis", "sigma_plane",
                        "max_path_cost", "geodesic_max_score") if not rg[k] > 0]
     bad += [k for k in ("min_edge_affinity", "local_min_score") if not 0.0 <= rg[k] <= 1.0]
     bad += [k for k in ("weak_boundary_penalty", "local_margin", "geodesic_margin", "prototype_weight",
                         "mcm_prior_weight") if not rg[k] >= 0]
-    if not is_int(rg["max_rounds"]) or rg["max_rounds"] < 1:
+    if not _is_int(rg["max_rounds"]) or rg["max_rounds"] < 1:
         bad.append("max_rounds")
-    if not is_int(rg["prototype_count"]) or not 0 <= rg["prototype_count"] <= 4:
+    if not _is_int(rg["prototype_count"]) or not 0 <= rg["prototype_count"] <= 4:
         bad.append("prototype_count (0..4)")
     bad += [k for k in ("reconcile_min_affinity", "reconcile_max_hard_fraction", "unknown_target_margin")
             if not 0.0 <= rg[k] <= 1.0]
     if not rg["lambda_inst"] >= 0:
         bad.append("lambda_inst")
     bad += [k for k, lo in (("reconcile_min_edges", 1), ("unknown_min_views", 0), ("unknown_max_hops", 1))
-            if not is_int(rg[k]) or rg[k] < lo]
+            if not _is_int(rg[k]) or rg[k] < lo]
     if bad:
         raise ValueError("region_growth settings out of range: {}".format(", ".join(bad)))
     for k in ("shape_refinement", "promote_seedless"):
@@ -1075,8 +1112,6 @@ def _validate_region_fruit(rf):
 
 def _validate_mcm(mc):
     """Numeric ranges of the mcm section (types are checked by _check_types)."""
-    def is_int(v):
-        return isinstance(v, int) and not isinstance(v, bool)
     fractions = ("pred_iou_thresh", "stability_score_thresh", "box_nms_thresh", "region_min_known",
                  "region_min_target", "containment", "depth_min_alpha", "signature_min_fraction", "min_overlap",
                  "min_common_fraction", "geometry_weight", "conflict_max_overlap", "min_vote_share",
@@ -1089,12 +1124,12 @@ def _validate_mcm(mc):
     counts = {"points_per_side": 1, "points_per_batch": 1, "crop_n_layers": 0, "min_mask_region_area": 0,
               "min_area_px": 1, "signature_chunk": 1, "min_shared_gaussians": 1, "min_vote_views": 1,
               "export_views": 0}
-    bad += [k for k, lo in counts.items() if not is_int(mc[k]) or mc[k] < lo]
-    if is_int(mc["signature_chunk"]) and mc["signature_chunk"] > 64:
+    bad += [k for k, lo in counts.items() if not _is_int(mc[k]) or mc[k] < lo]
+    if _is_int(mc["signature_chunk"]) and mc["signature_chunk"] > 64:
         bad.append("signature_chunk (<= 64)")
     mg = mc["merge"]
     ints = {"laplacian_ksize": 1, "adjacency_dilation": 1, "max_bbox_gap": 0, "max_merge_iterations": 0}
-    bad += ["merge." + k for k, lo in ints.items() if not is_int(mg[k]) or mg[k] < lo]
+    bad += ["merge." + k for k, lo in ints.items() if not _is_int(mg[k]) or mg[k] < lo]
     bad += ["merge." + k for k in ("feature_margin", "feature_weight", "edge_strength_threshold", "edge_penalty",
                                    "log_sigma", "min_contact_ratio", "depth_diff_threshold",
                                    "depth_boundary_threshold", "depth_weight", "depth_boundary_weight",
@@ -1107,7 +1142,7 @@ def _validate_mcm(mc):
     if not mc["instance_hard_min_mass"] >= 0:
         bad.append("instance_hard_min_mass")
     bad += [k for k, lo in (("hard_min_shared_gaussians", 1), ("hard_adjacency_hops", 1),
-                            ("instance_hard_min_views", 1)) if not is_int(mc[k]) or mc[k] < lo]
+                            ("instance_hard_min_views", 1)) if not _is_int(mc[k]) or mc[k] < lo]
     if bad:
         raise ValueError("mcm settings out of range: {}".format(", ".join(bad)))
     if mc["roi_feature_refinement"]:

@@ -58,9 +58,12 @@ class FakeSam(object):
 
 
 @unittest.skipUnless(HAVE_FEATURES, "needs CUDA and the rebuilt rasterizer")
-class McmExtractionTests(unittest.TestCase):
+class McmFixture(unittest.TestCase):
+    """SYNTHETIC rasterized scene shared by the GPU extraction tests (no test of its own): three toy lemons,
+    two touching, a leaf plane, a branch, toy 8-d features and FAKE SAM proposals."""
 
     def setUp(self):
+        """Build the synthetic scene, cameras, features and fake SAM table in a temporary folder."""
         import hashlib
         import torch
         from PIL import Image
@@ -196,11 +199,13 @@ class McmExtractionTests(unittest.TestCase):
                                                                      "logit_scale_exp": 50.0})
 
     def tearDown(self):
+        """Restore the patched functions and delete the temporary folder."""
         for m, k, f in self.saved:
             setattr(m, k, f)
         shutil.rmtree(self.tmp)
 
     def _cfg(self, *extra):
+        """Default config with the fixture overrides plus extra KEY=VALUE overrides."""
         from fruit3dgspp.config import load_config
         return load_config(None, self.cfg_overrides + list(extra))
 
@@ -225,6 +230,10 @@ class McmExtractionTests(unittest.TestCase):
             if len(own) == 1:
                 owners[int(own[0])] = (ob, len(ids) / float((self.owner == own[0]).sum()))
         return objs, owners, mixed
+
+
+class McmExtractionTests(McmFixture):
+    """MCM backend end to end on the synthetic fixture, with its comparator backends."""
 
     def test_mcm_backend_end_to_end_and_comparators(self):
         from fruit3dgspp import reconstruction as R

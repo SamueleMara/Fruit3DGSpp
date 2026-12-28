@@ -3,10 +3,13 @@
   ~/miniconda3/envs/gaussian_splatting/bin/python train_fruit3dgspp.py \
       --scene lemons --dataset D --geometry G --out OUT --fruit-type lemon
 
-Steps: geometry (clean RGB 3DGS, skipped when trained) -> extract -> encode -> lift -> semantic -> proposals ->
-regionfruit (fruit evidence from self-trained SAM-region decisions; mcm and grow use the field it makes) ->
-mcm -> grow; each in its own process and conda env, every one resumable (rerun the same command after a failure:
-finished work is reused, the MCM view stage continues after its last finished view). Choose steps with --steps,
+Default steps: geometry (clean RGB 3DGS, skipped when trained) -> extract -> encode -> lift -> semantic ->
+proposals -> instances (per-Gaussian contrastive instance features trained on the SAM proposals of every view, then
+3D clustering of the target-fruit Gaussians: object-extract --backend contrastive). Optional steps: regionfruit
+(fruit evidence from self-trained SAM-region decisions; later steps use the field it makes), mcm -> grow (MCM
+region association + region growing). Each step runs in its own process and conda env and is resumable (rerun the
+same command after a failure: finished work is reused, the MCM view stage continues after its last finished
+view). Choose steps with --steps,
 or start from an existing semantic field with --semantic-id. Log: <out>/logs/train_<scene>_<time>.log (+ .json
 summary). Exit code 0 only when every selected step finished.
 (train.py is the original 3DGS trainer, used by the geometry step: this file does not replace it.)
@@ -22,7 +25,8 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 
 
 def parse_args(argv=None):
-    from fruit3dgspp.scene_runner import DEFAULT_PYTHON, STEPS
+    """Parse the per-scene command line (scene, inputs, steps, reference view, environments)."""
+    from fruit3dgspp.scene_runner import DEFAULT_PYTHON, DEFAULT_STEPS, STEPS
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--scene", required=True, help="scene name (logs, summaries)")
     p.add_argument("--dataset", required=True, help="COLMAP dataset root (images/, sparse/0)")
@@ -34,8 +38,9 @@ def parse_args(argv=None):
                    help="config of every step up to mcm (default configs/fruit3dgspp/mcm.yaml)")
     p.add_argument("--grow-config", default=os.path.join(ROOT, "configs", "fruit3dgspp", "region_growth.yaml"),
                    help="config of the grow step (default configs/fruit3dgspp/region_growth.yaml)")
-    p.add_argument("--steps", default=",".join(STEPS),
-                   help="comma-separated steps to run, in pipeline order (default: all: {})".format(",".join(STEPS)))
+    p.add_argument("--steps", default=",".join(DEFAULT_STEPS),
+                   help="comma-separated steps to run, in pipeline order (default: {}; all steps: {})".format(
+                       ",".join(DEFAULT_STEPS), ",".join(STEPS)))
     p.add_argument("--semantic-id", help="use this finished semantic field (skips encode and semantic)")
     p.add_argument("--feature-scales", help="DINOv3 token scales, e.g. 1,4 (sets features.scales)")
     p.add_argument("--semantic-scale", type=int, help="scale the semantic field scores (semantic_field.feature_scale)")
@@ -87,6 +92,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    """Run the requested steps for one scene; 0 when DONE or DRY_RUN, 1 otherwise."""
     from fruit3dgspp.scene_runner import run_scene
     a = parse_args(argv)
     log = a.log or os.path.join(a.out, "logs", "train_{}_{}.log".format(a.scene, time.strftime("%Y%m%d_%H%M%S")))

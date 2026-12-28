@@ -379,7 +379,7 @@ Pair inspection (`tools/inspect_pair_evidence.py`, `graph/pair_evidence/samples.
 - New: `test_views.py` (rule, split, hash separation, no-bypass guard, pooling) and a CLI repeated `--set` test.
 
 ## Follow-up 2026-12-17 (d): 3-class semantic debugger (implemented, not yet run on real data)
-Spec: `Fruit3DGSpp_3Class_Semantic_Debugger_Spec.md`.
+Spec: `notes/specs/Fruit3DGSpp_3Class_Semantic_Debugger_Spec.md`.
 - **Question:** does the lifted field carry 3D-consistent fruit / leaf / branch semantics? No instance reasoning, training, masks or geometry change.
 
 ### Commands and modules
@@ -1223,3 +1223,49 @@ Scratch exploration first (same production functions; tree01 scale-4 field, 43 d
   (`agreement/dev__obj_mcm_grow_735e31df34.json`): union P 0.901 / R 0.266 / IoU 0.259; instances P 0.462 /
   R 0.138 / F1 0.212, 16 objects per view (reference 56), 58 merges, 2 splits. Best objects so far (region-fruit
   + grow 0.195 / 0.174, text threshold 0.185 / 0.157) but recall is still the limit.
+
+## 2026-12-27: contrastive instance backend (replaces MCM association by default)
+
+Problem (viewer, user): most fruit Gaussians end in no object. tree01 MCM: 9,860 confident fruit regions over 344
+views but only 9,036 accepted cross-view links (~342k pairs "unknown" for too little shared support, 42,754 blocked
+by cannot-links) -> 100 objects; multifruit2: 508 positive links blocked by cannot-links vs 136 accepted -> 2 objects.
+
+Method (`reasoning/contrastive_instances.py`, object-extract `--backend contrastive`, settings
+`contrastive_instances`): one unit 16-d feature per Gaussian, rendered with the full-contributor feature rasterizer
+and trained with multi-positive InfoNCE on pixels labelled by the smallest cached SAM proposal covering them (fruit
+pixels oversampled 70 %); then target-fruit Gaussians linked within 5 x their median NN distance when
+cos >= 0.7, components >= 20 Gaussians. Optional 3D kNN term (`lambda_3d`, default 0, not yet evaluated).
+Features saved as `contrastive_features.npz`. Runner step `instances`; DEFAULT steps of train_fruit3dgspp.py are now
+geometry, extract, encode, lift, semantic, proposals, instances (regionfruit / mcm / grow opt-in via --steps).
+
+Dev results (scratch scripts, agreement with Grounded-SAM masks, not ground truth):
+- multifruit2 (dev = even views, 10): MCM+grow F1 0.396 / union IoU 0.328 (2 objects); proximity only (radius 5x)
+  0.466 / 0.764; contrastive (4000 steps) radius 5x cos 0.7: F1 0.829 / IoU 0.772 (10 objects, 3 merges).
+  Average-linkage agglomerative on the features: best F1 0.372 (over-splits), rejected.
+- tree01 (43 dev views): MCM+grow 0.212 / 0.259 (100 objects); proximity only r=0.01: 0.262 / 0.492;
+  contrastive (2064 steps) radius 5x cos 0.7: 0.279 / 0.482 (225 objects, 164 merges). Touching apples still merge
+  on tree01; longer training not yet measured (the default 4000 steps run is the full-run result).
+- Test views not scored yet (tree01 test, multifruit2 odd views).
+Full run of all 8 scenes launched 2026-12-27 ~14:30 with the default steps.
+
+### 2026-12-27: full run of all 8 scenes (default steps, contrastive instances), all DONE
+
+| scene | object id | objects | fruit Gaussians assigned |
+|---|---|---|---|
+| apricot | obj_contrastive_2889849bdd | 2 | 472 / 574 |
+| avocado | obj_contrastive_d607e08510 | 18 | 2,994 / 4,816 |
+| mango | obj_contrastive_c465098669 | 3 | 1,686 / 2,467 |
+| peach | obj_contrastive_e0b56802d0 | 1 | 984 / 1,512 |
+| multifruit2 | obj_contrastive_dcae69d40d | 15 | 6,012 / 9,080 |
+| multifruit3 | obj_contrastive_9ac41a2cac | 11 | 4,829 / 7,248 |
+| lemons (reference rgb_008) | obj_contrastive_29f2a2c164 | 5 | 1,709 / 2,620 |
+| tree01 (reference frame_00182) | obj_contrastive_64fe2331b1 | 219 | 26,342 / 34,480 |
+
+Scores (agreement with Grounded-SAM masks):
+- tree01 dev: F1 0.270 / union IoU 0.480 (MCM+grow 0.212 / 0.259), 163 merges; same as the prototype.
+- multifruit2 (refit semantic field with ground/sky prompts, 76b75426ab): dev F1 0.712 / IoU 0.771, test (odd
+  views) F1 0.684 / IoU 0.750 (MCM+grow test 0.340 / 0.307). On the old field 05a660f1f3 the production step gives
+  dev 0.749 / 0.776 (15 objects), so the field change costs ~0.04.
+- CORRECTION: the prototype's 0.829 was the best cell of a 15-setting dev grid whose neighbours were 0.50-0.71
+  (r5 cos 0.5: 0.50, cos 0.8: 0.67); it overstated the method. Rerun with the same settings gives ~0.75. The F1 is
+  sensitive to min_cos: the clustering rule is fragile and is the next thing to fix (also tree01 merges).

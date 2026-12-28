@@ -27,10 +27,13 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-STEPS = ("geometry", "extract", "encode", "lift", "semantic", "proposals", "regionfruit", "mcm", "grow")
+STEPS = ("geometry", "extract", "encode", "lift", "semantic", "proposals", "regionfruit", "mcm", "grow", "instances")
+# steps run when --steps is not given: fruit instances from the contrastive backend (MCM / growing / region-fruit
+# stay selectable; on tree01 and multifruit2 dev views the contrastive instances agree better with the reference)
+DEFAULT_STEPS = ("geometry", "extract", "encode", "lift", "semantic", "proposals", "instances")
 # conda environment of each step (the encoders need the modern env, SAM its own, the rasterizer the legacy one)
 STEP_ENV = {"geometry": "gs", "extract": "dino", "encode": "dino", "lift": "gs", "semantic": "gs",
-            "proposals": "sam", "regionfruit": "gs", "mcm": "gs", "grow": "gs"}
+            "proposals": "sam", "regionfruit": "gs", "mcm": "gs", "grow": "gs", "instances": "gs"}
 DEFAULT_PYTHON = {"gs": "~/miniconda3/envs/gaussian_splatting/bin/python",
                   "dino": "~/miniconda3/envs/loopmap/bin/python",
                   "sam": "~/miniconda3/envs/grounded-sam2/bin/python"}
@@ -88,6 +91,10 @@ def step_command(step, o, ids, result_json):
         return run + ["object-extract"] + cfg + base + ["--dataset", o.dataset, "--geometry", o.geometry,
                                                        "--backend", "mcm", "--semantic-id", ids["semantic_id"],
                                                        "--region-id", ids["region_id"], "--resume"] + dbg + sets
+    if step == "instances":
+        return run + ["object-extract"] + cfg + base + ["--dataset", o.dataset, "--geometry", o.geometry,
+                                                       "--backend", "contrastive", "--semantic-id", ids["semantic_id"],
+                                                       "--region-id", ids["region_id"], "--resume"] + dbg + sets
     if step == "grow":
         return run + ["object-extract", "--config", o.grow_config] + base + [
             "--dataset", o.dataset, "--geometry", o.geometry, "--semantic-id", ids["semantic_id"],
@@ -139,6 +146,7 @@ def run_scene(o, log_path):
     os.makedirs(rdir, exist_ok=True)
     with open(log_path, "ab") as fh:
         def say(msg):
+            """Print a time-stamped runner line and append it to the scene log."""
             line = "[train {}] {} {}\n".format(o.scene, time.strftime("%H:%M:%S"), msg)
             sys.stdout.write(line)
             sys.stdout.flush()
@@ -153,7 +161,7 @@ def run_scene(o, log_path):
                 summary["steps"].append(rec)
                 continue
             need = {"proposals": ["semantic_id"], "regionfruit": ["semantic_id", "region_id"],
-                    "mcm": ["semantic_id", "region_id"],
+                    "mcm": ["semantic_id", "region_id"], "instances": ["semantic_id", "region_id"],
                     "grow": ["semantic_id", "object_id"]}.get(step, [])
             missing = [k for k in need if not ids.get(k)]
             if missing:
@@ -173,7 +181,7 @@ def run_scene(o, log_path):
                 summary["steps"].append(rec)
                 ids.update({k: ids[k] or "<{} from {}>".format(k, step) for k in ids
                             if (k, step) in (("semantic_id", "semantic"), ("region_id", "proposals"),
-                                             ("object_id", "mcm"))})
+                                             ("object_id", "mcm"), ("object_id", "instances"))})
                 if step == "regionfruit":
                     ids["semantic_id"] = "<semantic_id from regionfruit>"
                 continue
@@ -191,7 +199,8 @@ def run_scene(o, log_path):
                            "predicted_unique_objects")})
             summary["steps"].append(rec)
             if rec["status"] != "DONE":
-                say("{}: FAILED (exit code {}, status {}{}): the stage's own log is in {}/logs; this run's log {}".format(
+                say(("{}: FAILED (exit code {}, status {}{}): the stage's own log is in {}/logs; "
+                     "this run's log {}").format(
                     step, code, status, ", " + str(res.get("reason")) if res and res.get("reason") else "", o.out,
                     log_path))
                 break

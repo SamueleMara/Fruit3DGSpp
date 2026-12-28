@@ -1,4 +1,4 @@
-# Fruit3DGS++ 3-class semantic debugger (Fruit3DGSpp_3Class_Semantic_Debugger_Spec.md).
+# Fruit3DGS++ 3-class semantic debugger (notes/specs/Fruit3DGSpp_3Class_Semantic_Debugger_Spec.md).
 # Checks whether the lifted DINOv3 field carries 3D-consistent fruit / leaf / branch
 # semantics. No instance reasoning, no training, no masks, no geometry change.
 # Every key is documented in src/fruit3dgspp/config.py (DEFAULTS); unknown keys fail.

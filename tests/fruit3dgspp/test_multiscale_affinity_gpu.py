@@ -1,6 +1,6 @@
 """End-to-end smoke test of the opt-in modes and the visual debugger on the SYNTHETIC rasterized MCM fixture.
 
-Reuses test_mcm_extraction.McmExtractionTests.setUp (three toy lemons, leaf plane, branch, toy 8-d features,
+Reuses test_mcm_extraction.McmFixture.setUp (three toy lemons, leaf plane, branch, toy 8-d features,
 FAKE SAM proposals): every input is a fixture and nothing here is a result. Checks that the new switches run
 through the production stages, keep the fixture's objects pure, preserve parent cores, write their artifacts,
 and that debug-field produces a validated folder (PNG / PLY parse, ids, palette) and replaces, never mixes,
@@ -13,15 +13,11 @@ import unittest
 import numpy as np
 
 import _setup  # noqa: F401
-from test_mcm_extraction import HAVE_FEATURES, McmExtractionTests
+from test_mcm_extraction import HAVE_FEATURES, McmFixture
 
 
 @unittest.skipUnless(HAVE_FEATURES, "needs CUDA and the rebuilt rasterizer")
-class MultiscaleAffinityGpuTests(McmExtractionTests):
-
-    @unittest.skip("inherited baseline test: run in test_mcm_extraction")
-    def test_mcm_backend_end_to_end_and_comparators(self):
-        pass
+class MultiscaleAffinityGpuTests(McmFixture):
 
     def test_new_modes_and_debug_field(self):
         from fruit3dgspp import reconstruction as R
@@ -87,7 +83,8 @@ class MultiscaleAffinityGpuTests(McmExtractionTests):
                     "instances/instance_affinity_edges.ply"):
             self.assertTrue(os.path.isfile(os.path.join(d, rel)), rel)
         # one 3DGS PLY holds every per-Gaussian layer; no other Gaussian point PLY is written
-        plys = sorted(os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) for f in fs if f.endswith(".ply"))
+        plys = sorted(os.path.relpath(os.path.join(r, f), d)
+                      for r, _, fs in os.walk(d) for f in fs if f.endswith(".ply"))
         self.assertEqual([x for x in plys if x not in ("gaussians_debug.ply", "instances/instance_affinity_edges.ply",
                                                          "instances/obb_boxes.ply", "instances/obb_centers.ply")], [])
         grec = [f for f in man["files"] if f["path"] == "gaussians_debug.ply"][0]

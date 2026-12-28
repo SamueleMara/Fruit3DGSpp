@@ -77,6 +77,7 @@ def objects_dir(out, oid):
 
 
 def _digest(payload):
+    """SHA-1 hex digest of a JSON-serialisable payload (sorted keys), used for artifact ids."""
     return hashlib.sha1(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -107,6 +108,8 @@ class Scorer:
     """
 
     def __init__(self, T, fam_index, tau, sf, protos=None, proto_groups=None, W=None, b=None):
+        """Store the text embeddings T, prompt-family index, temperature, scale factor and the optional
+        reference prototypes / linear head used by text() and the prototype scorers."""
         self.T, self.fam, self.tau, self.sf = T, fam_index, tau, sf
         self.protos, self.groups, self.W, self.b = protos, proto_groups, W, b
 
@@ -261,7 +264,8 @@ def stage_semantic_fit(dataset, geometry, out, cfg, semantic_id=None, resume=Fal
             _, held, vinfo = P._view_split(scene, cfg)
             if refd is not None:
                 check_registered_reference(refd, list(cams) + list(held), dataset)
-                if ref["image_name"] and ref["mode"] == "registered_view" and ref["image_name"] != refd["record"]["camera"]:
+                if ref["image_name"] and ref["mode"] == "registered_view" \
+                        and ref["image_name"] != refd["record"]["camera"]:
                     raise ValueError("reference.image_name {} but the image bytes are those of {}".format(
                         ref["image_name"], refd["record"]["camera"]))
             # keys introduced later (feature_scale, fusion options) at their earlier-behaviour value are left out of
@@ -598,7 +602,8 @@ def _train_head(scorer, tok, soft, tok_ok, val_tok, M, refd, fv, P_prior, cams, 
     a = soft["a"][tok_ok]
     v = val_tok[tok_ok]
     t = lambda x: torch.as_tensor(np.asarray(x), dtype=torch.float32, device=dev)  # noqa: E731
-    data = {"tok_feat": t(tok[tok_ok]), "tok_prior": t(np.log(np.maximum(Pp_tok, 1e-12))), "tok_q": t(soft["q"][tok_ok]),
+    data = {"tok_feat": t(tok[tok_ok]), "tok_prior": t(np.log(np.maximum(Pp_tok, 1e-12))),
+            "tok_q": t(soft["q"][tok_ok]),
             "tok_w": t(a * bal * ~v), "tok_w_val": t(a * bal * v), "M": t(M)}
     rec = {"mode": hc["mode"], "tokens_train": int((~v).sum()), "tokens_validation": int(v.sum())}
     ref_mass, direct = np.zeros(N), np.zeros(N, bool)
@@ -623,7 +628,8 @@ def _train_head(scorer, tok, soft, tok_ok, val_tok, M, refd, fv, P_prior, cams, 
             "labelled_pixels": int(labelled.sum()), "eligible_pixels": int(elig.sum()),
             "labelled_but_uncovered_pixels": int((labelled & ~elig).sum()),
             "uncovered_labelled_target_pixels": int((np.isin(set_idx, tgt_sets) & ~elig).sum()),
-            "mean_unknown_mass_on_labelled": float(np.mean((A.cpu().numpy() - Kn)[labelled])) if labelled.any() else None,
+            "mean_unknown_mass_on_labelled": (float(np.mean((A.cpu().numpy() - Kn)[labelled]))
+                                              if labelled.any() else None),
             "render_size": [H, W], "rule": "eligible = valid annotation and K(p) >= min_known_mass (geometry / support "
                                            "only, independent of the predictions)"}
         el_t = torch.as_tensor(elig.astype(np.float32), device=dev)[None]
@@ -876,7 +882,8 @@ def _reference_panel(sdir, image_path, fmap, scorer, tok, tvalid, labels, sf):
     pal = np.array([sf["colors"][c] for c in SC.CLASS_NAMES], np.uint8)
     Pf = scorer.all(tok)[4]
     pred = np.where(tvalid, np.argmax(np.nan_to_num(Pf, nan=-1), axis=1), -1)
-    a = V.caption(V.token_label_panel(rgb, fmap.grid, pred, pal), "reference tokens: final class (FIT on training data)")
+    a = V.caption(V.token_label_panel(rgb, fmap.grid, pred, pal),
+                  "reference tokens: final class (FIT on training data)")
     lab = np.zeros(labels.shape + (3,), np.uint8)
     lab[labels >= 0] = (np.array([60, 60, 60]) + 40 * labels[labels >= 0, None] % 255).astype(np.uint8)
     b = V.caption(lab, "reference label sets (grey levels), black = void")
@@ -920,6 +927,8 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
         payload.update(_mcm_payload(out, cfg))
     if backend == "mcm_grow":                # mcm_grow-only identity: parent digest + consumed file hashes
         payload.update(_grow_payload(out, cfg, semantic_id))
+    if backend == "contrastive":             # contrastive-only identity: its settings + proposal cache digest
+        payload.update(_contrastive_payload(out, cfg))
     digest = _digest(payload)
     oid = object_id or "obj_{}_{}".format(backend, digest[:10])
     odir = objects_dir(out, oid)
@@ -1032,6 +1041,14 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
                 inst, labels_sem, reason = gres["instance_id"], gres["semantic_class"], gres["reason"]
                 target = labels_sem == SC.TARGET
                 sinfo = gres["info"]
+            elif backend == "contrastive":
+                # per-Gaussian features trained on the SAM proposals of every view replace region association
+                from fruit3dgspp.reasoning import contrastive_instances as CI
+                cres = CI.extract_contrastive_instances(dataset, out, cfg, srec, sem, cams, gaussians, pipe,
+                                                        geo["means"], log)
+                inst, labels_sem, reason = cres["instance"], cres["semantic_class"], cres["reason"]
+                target = labels_sem == SC.TARGET
+                sinfo = cres["info"]
             else:
                 labels_sem, reason, sinfo = OS.seeded_potts(Pf, cls, valid, nv, gi, gj, w, status, sc, log=log)
                 target = labels_sem == SC.TARGET
@@ -1055,6 +1072,8 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
         entry["reference_label_files_opened"] = ref_files
         if backend == "mcm":                 # generated artifacts, logged with hash and origin (not masks)
             entry["generated_region_files_opened"] = mres["files"]
+        if backend == "contrastive":         # generated proposal files, logged with hash and origin (not masks)
+            entry["generated_region_files_opened"] = cres["files"]
         if backend == "mcm_grow":            # parent artifacts (generated, hashed), never masks
             entry["parent_object_id"] = parent["object_id"]
             entry["parent_files_opened"] = parent["files"]
@@ -1064,7 +1083,8 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
         inst_f = instance_fields(inst)                # instance_id, in every PLY of the extraction
         fields = [("semantic_class", labels_sem.astype(np.int8)), ("semantic_status", sem["status"].astype(np.int8)),
                   ("unresolved_reason", reason.astype(np.int8))] + inst_f + [("membership", membership)] + \
-                 [("p_" + c, np.nan_to_num(Pf[:, k], nan=-1.0).astype(np.float32)) for k, c in enumerate(SC.CLASS_NAMES)]
+                 [("p_" + c, np.nan_to_num(Pf[:, k], nan=-1.0).astype(np.float32))
+                  for k, c in enumerate(SC.CLASS_NAMES)]
         log("[object-extract] writing outputs to {}".format(odir))
         p_scene, p_fruits = write_object_plys(ply, odir, fields, inst)
         # default light 3DGS exports from the extraction's final classes (original attributes + instance_id)
@@ -1104,6 +1124,11 @@ def stage_object_extract(dataset, geometry, out, cfg, semantic_id, object_id=Non
             codes = MI.UNRESOLVED_REASONS
             MI.write_mcm_diagnostics(odir, mres, sem["class"], cfg["semantic_field"]["colors"],
                                      debug_count(cfg, cfg["mcm"]["export_views"]))
+        if backend == "contrastive":
+            from fruit3dgspp.reasoning import contrastive_instances as CI
+            codes = CI.UNRESOLVED_REASONS
+            np.savez(os.path.join(odir, "contrastive_features.npz"), gaussian_id=cres["fruit_idx"],
+                     features=cres["features"].astype(np.float16))
         if backend == "mcm_grow":
             codes = SRG.GROW_REASONS
             SRG.write_growth_diagnostics(odir, gres, geo["means"], {
@@ -1208,6 +1233,20 @@ def _mcm_payload(out, cfg):
             "mcm_version": MCM_VERSION, "region_digest": man["input_digest"]}
 
 
+def _contrastive_payload(out, cfg):
+    """Input-digest entries of backend contrastive: its settings, the proposal cache digest, the version."""
+    from fruit3dgspp.config import identity_section
+    from fruit3dgspp.features.mcm_regions import load_regions
+    from fruit3dgspp.reasoning.contrastive_instances import CONTRASTIVE_VERSION
+    if not cfg["mcm"]["region_id"]:
+        raise ValueError("object-extract with backend contrastive needs proposals: --region-id <reg_id> | latest "
+                         "(run propose-regions first)")
+    _, man = load_regions(out, cfg["mcm"]["region_id"])
+    return {"contrastive_instances": identity_section(cfg, "contrastive_instances"),
+            "contrastive_version": CONTRASTIVE_VERSION, "region_id": cfg["mcm"]["region_id"],
+            "region_digest": man["input_digest"]}
+
+
 def read_reference_labels_checked(srefd):
     """(labels, sets) of a semantic field's reference, refusing a label file changed since semantic-fit."""
     from fruit3dgspp.features.reference_labels import read_reference_labels
@@ -1260,6 +1299,7 @@ def _joint_objects(geo, oriented, reliable, gi, gj, w, status, target, cfg, log)
     inst = drop_small(inst, cfg["object_segmentation"]["min_object_gaussians"])
 
     def js(hs):
+        """JSON form of (center, rotation, axes) shape hypotheses."""
         return [{"center": np.asarray(c).tolist(), "rotation": np.asarray(R).tolist(), "axes": np.asarray(a).tolist()}
                 for c, R, a in hs]
     hyp = {"info": res["info"], "trace": res["trace"], "initial_hypotheses": js(res["initial_hypotheses"]),
@@ -1366,6 +1406,7 @@ def _visibility(cams, gaussians, pipe, h, cfg_graph, inst):
 
 
 def _flags(ob, metric, fs):
+    """Quality flags of one object record (observed-surface only, non-metric, shape underdetermined, ...)."""
     f = ["observed_surface_only_in_gaussians"]
     if not metric:
         f.append("non_metric")
