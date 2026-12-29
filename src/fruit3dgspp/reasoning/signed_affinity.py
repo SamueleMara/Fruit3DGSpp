@@ -23,7 +23,7 @@ or < min_anchors distinct nodes per class) -> the declared bootstrap FALLBACK co
 
 import numpy as np
 
-AFFINITY_VERSION = "2"  # 2: EM prior shift skipped under FALLBACK calibration
+AFFINITY_VERSION = "3"  # 2: EM prior shift skipped under FALLBACK calibration; 3: per-edge shift (exempt edges)
 FALLBACK = {"b": -1.0, "w_f": 3.0, "w_d": 0.8, "w_v": 3.0}
 EPS = 1e-6
 
@@ -57,27 +57,35 @@ def em_prior(A, max_iter=500, tol=1e-7):
     return pi, int(max_iter), False
 
 
-def apply_cost_prior(c, A_ref, mode, calibration_status):
+def apply_cost_prior(c, A_ref, mode, calibration_status, exempt=None):
     """Signed costs under the chosen edge prior. mode "balanced" keeps c = logit(A) of the class-balanced fit;
-    "em_prior_shift" adds log(pi / (1 - pi)) to every cost, pi = em_prior(A_ref) (A_ref: posteriors of the
-    supported local edges). The shift is skipped when calibration_status is "FALLBACK": em_prior assumes a model
-    calibrated up to the prior, which the bootstrap coefficients are not.
-    -> (costs [E] float64, record dict, log message or None)."""
+    "em_prior_shift" adds log(pi / (1 - pi)) to the costs, pi = em_prior(A_ref) (A_ref: posteriors of the
+    supported local edges), except on the exempt [E] bool edges (None: no exemption), which keep logit(A): the
+    scene-wide SAME prior is dominated by fruit-interior edges and would otherwise turn reliable repulsive
+    evidence attractive (tree01: +4.8 log-odds). The shift is skipped when calibration_status is "FALLBACK":
+    em_prior assumes a model calibrated up to the prior, which the bootstrap coefficients are not.
+    -> (costs [E] float64, per-edge shift [E] float64, record dict, log message or None)."""
     c = np.asarray(c, np.float64)
+    none = np.zeros(len(c))
     if mode == "balanced":
-        return c, {"mode": "balanced"}, None
+        return c, none, {"mode": "balanced"}, None
     if mode != "em_prior_shift":
         raise ValueError("cost_prior must be balanced or em_prior_shift, got {!r}".format(mode))
     if calibration_status == "FALLBACK":
-        return c, {"mode": "balanced", "requested": "em_prior_shift",
+        return c, none, {"mode": "balanced", "requested": "em_prior_shift",
                    "skipped": "calibration FALLBACK: posteriors not calibrated"}, \
             "EM prior shift skipped: calibration fell back to the bootstrap coefficients"
     pi, it, conv = em_prior(A_ref)
     shift = float(np.log(pi / (1.0 - pi)))
-    rec = {"mode": "em_prior_shift", "pi_same": pi, "iterations": it, "converged": conv, "log_odds_shift": shift}
-    msg = "EM prior shift: SAME prior {:.3f} -> cost shift {:+.2f} ({} iterations{})".format(
-        pi, shift, it, "" if conv else ", NOT converged")
-    return c + shift, rec, msg
+    ex = np.zeros(len(c), bool) if exempt is None else np.asarray(exempt, bool)
+    if ex.shape != c.shape:
+        raise ValueError("exempt must be one bool per edge ({} costs, {} flags)".format(len(c), ex.size))
+    per_edge = np.where(ex, 0.0, shift)
+    rec = {"mode": "em_prior_shift", "pi_same": pi, "iterations": it, "converged": conv, "log_odds_shift": shift,
+           "exempt_edges": int(ex.sum())}
+    msg = "EM prior shift: SAME prior {:.3f} -> cost shift {:+.2f} ({} iterations{}), {} edges exempt".format(
+        pi, shift, it, "" if conv else ", NOT converged", int(ex.sum()))
+    return c + per_edge, per_edge, rec, msg
 
 
 def auc(score, y):

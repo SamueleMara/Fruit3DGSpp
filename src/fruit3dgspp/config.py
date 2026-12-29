@@ -58,6 +58,9 @@ CHOICES = {
     ("contrastive_mv", "partition_mode"): ("radius_cc", "adaptive_cc", "signed"),
     ("contrastive_mv", "cost_prior"): ("balanced", "em_prior_shift"),
     ("contrastive_mv", "fallback_partition"): ("adaptive_cc", "signed"),
+    ("contrastive_mv", "negative_parent_scope"): ("fruit_supported", "fruit_level"),
+    ("contrastive_mv", "cost_prior_scope"): ("all_edges", "non_repulsive"),
+    ("contrastive_mv", "prior_consistency"): ("cost_only", "all_stages"),
     ("contrastive_mv", "allow_unknown_expansion"): (False,),
     ("region_growth", "mode"): ("local", "geodesic"),
     ("mcm", "sam_model_type"): ("vit_h", "vit_l", "vit_b"),
@@ -609,6 +612,10 @@ DEFAULTS = {
         "region_min_quality": 0.0,    # SAM predicted_iou x stability gate (0 = off)
         "dominant_region_min": 0.6,
         "negative_parent_rule": True, # no negative evidence between proposals sharing a fruit-supported parent
+        "negative_parent_scope": "fruit_supported",  # parents that discount negatives: fruit_supported (any
+                                      # fruit-supported raw mask, composite ones included) | fruit_level (only
+                                      # non-composite parents: a mask holding >= 2 fruit-supported proposals is a
+                                      # cluster of several fruits and must not veto their separation; spec 5.2)
         "view_bin_degrees": 15.0,
         "evidence_alpha": 1.0,
         "evidence_kappa": 2.0,
@@ -623,6 +630,13 @@ DEFAULTS = {
         "calibration_l2": 0.01,
         "cost_prior": "balanced",     # balanced (spec: class-balanced fit, c = logit A) | em_prior_shift (declared
                                       # variant: c + log(pi / (1 - pi)) with pi the EM edge prior of the scene)
+        "cost_prior_scope": "all_edges",  # edges the EM prior shift applies to: all_edges | non_repulsive (edges
+                                      # with a DIFFERENT pseudo-label keep the class-balanced cost logit A)
+        "prior_consistency": "cost_only",  # cost_only: the shift enters the signed costs only, cores / growth
+                                      # thresholds read the unshifted A | all_stages: every stage reads the shifted
+                                      # model (A = sigmoid(shifted cost); growth adds the edge shift to the intercept)
+        "split_on_different": False,  # refinement also tries an objective-improving split of an instance holding an
+                                      # internal edge with a DIFFERENT pseudo-label (anchors: hard, then DIFFERENT)
         "fallback_partition": "adaptive_cc",  # partition when calibration falls back (no DIFFERENT pseudo-labels):
                                       # adaptive_cc (arm E2 on the same graph) | signed (bootstrap coefficients);
                                       # chosen on lemons dev + the synthetic fixture, where signed cut fruits apart

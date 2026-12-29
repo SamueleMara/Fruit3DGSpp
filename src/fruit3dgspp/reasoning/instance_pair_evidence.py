@@ -24,10 +24,14 @@ Pair evidence of one view (section 5.2), both nodes observed (z >= observation_m
 observation_min_omega, k >= observation_min_known), else nothing:
     s_v = sum over positively reliable regions r of q_ivr q_jvr,
     d_v = q_iv,a q_jv,b  when the dominant regions a != b both hold >= dominant_region_min of the node's mass, are
-          both reliable fruit regions and do not share a fruit-supported raw parent proposal; else 0,
+          both reliable fruit regions and do not share a discounting raw parent proposal; else 0,
 so 0 <= s_v + d_v <= k_iv k_jv <= 1. A region r is positively reliable when its labelled pixels have rendered known
 coverage >= region_min_known and fruit share >= region_min_fruit_share, its SAM quality >= region_min_quality and it
-is not composite (its raw mask does not contain >= 2 other fruit-supported proposals). Rejected evidence stays
+is not composite (its raw mask does not contain >= 2 other fruit-supported proposals). A discounting parent is a
+fruit-supported raw mask (negative_parent_scope fruit_supported) or, with fruit_level, a fruit-supported mask that
+is not composite: a mask holding >= 2 fruit-supported proposals is a cluster of several fruits, so it must not veto
+their separation (spec 5.2: only a plausible fruit-level parent discounts); whether two such proposals are one
+fruit seen in fragments or two fruits is then left to the cross-view aggregation below. Rejected evidence stays
 UNKNOWN; it is never reversed into the other sign. Observation weight w_v = min(omega_iv, omega_jv).
 
 Aggregation (section 5.3). Views are grouped by the direction from the camera centre to the pair midpoint in a
@@ -388,7 +392,8 @@ def region_reliability(view, ev):
 
 
 def shared_parent_keys(view, msup):
-    """Sorted int64 keys a * R + b (a < b) of region pairs that share a fruit-supported raw parent proposal."""
+    """Sorted int64 keys a * R + b (a < b) of region pairs that share a raw parent proposal p with msup[p]
+    (msup [R] bool: the masks allowed to discount, e.g. fruit-supported or fruit-supported and non-composite)."""
     R = int(view["n_regions"])
     ptr, idx = view["parent_ptr"], view["parent_idx"]
     child = np.repeat(np.arange(R), np.diff(ptr))
@@ -419,7 +424,7 @@ def view_pair_evidence(view, ei, ej, zmax, ev, n):
     if not both.any():
         return {"sel": np.zeros(0, np.int64), "s": np.zeros(0), "d": np.zeros(0), "w": np.zeros(0),
                 "observed_both": both, "discounted_parent": disc}
-    rel, msup, _ = region_reliability(view, ev)
+    rel, msup, composite = region_reliability(view, ev)
     from scipy.sparse import diags
     Qr = Q @ diags(rel.astype(np.float64))
     b = np.nonzero(both)[0]
@@ -441,7 +446,8 @@ def view_pair_evidence(view, ei, ej, zmax, ev, n):
     if ev["negative_parent_rule"] and neg_ok.any():
         R = np.int64(view["n_regions"])
         keys = np.minimum(ri, rj) * R + np.maximum(ri, rj)
-        shared = np.isin(keys, shared_parent_keys(view, msup))
+        disc_mask = msup & ~composite if ev["negative_parent_scope"] == "fruit_level" else msup
+        shared = np.isin(keys, shared_parent_keys(view, disc_mask))
         disc[b[neg_ok & shared]] = True
         neg_ok &= ~shared
     d = np.where(neg_ok, dom_q[a_i] * dom_q[a_j], 0.0)

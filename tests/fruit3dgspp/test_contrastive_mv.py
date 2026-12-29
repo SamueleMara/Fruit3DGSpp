@@ -105,6 +105,30 @@ class EvidenceTests(unittest.TestCase):
                                 n)
         self.assertAlmostEqual(float(r2["d"][0]), 0.81, places=5)
 
+    def test_fruit_level_scope_keeps_negatives_under_a_composite_parent(self):
+        """SYNTHETIC: two fruit proposals 0, 1 under a raw mask 2 that holds both (composite: >= 2 fruit-supported
+        proposals). Scope fruit_supported discounts their negative; fruit_level keeps it (d = 0.81), and still
+        discounts under a non-composite parent (mask 2 holding proposal 0 and a non-fruit proposal 3)."""
+        from fruit3dgspp.reasoning.instance_pair_evidence import region_reliability, view_pair_evidence
+        n = 3
+        v = _view(n, [(0, 0, 0.9), (1, 1, 0.9), (2, 2, 0.9)], 3, parents=[(0, 2), (1, 2)])
+        self.assertTrue(region_reliability(v, _ev())[2][2])               # mask 2 is composite
+        ei, ej, zmax = np.array([0]), np.array([1]), np.full(n, 10.0)
+        r_sup = view_pair_evidence(v, ei, ej, zmax, _ev(), n)
+        self.assertEqual(len(r_sup["sel"]), 0)
+        self.assertTrue(r_sup["discounted_parent"][0])
+        r_lvl = view_pair_evidence(v, ei, ej, zmax, _ev(negative_parent_scope="fruit_level"), n)
+        self.assertFalse(r_lvl["discounted_parent"][0])
+        self.assertAlmostEqual(float(r_lvl["d"][0]), 0.81, places=5)
+        # non-composite fruit parent (mask 3 is fruit-supported and holds 0 and 1, where 1 is a non-fruit mask
+        # region only for the composite count): build it with proposal 1 not fruit-supported at mask level
+        v2 = _view(4, [(0, 0, 0.9), (1, 1, 0.9), (2, 3, 0.9)], 4, parents=[(0, 3), (1, 3)])
+        v2["mask_fruit"] = np.array([100, 0, 100, 100], np.int64)        # raw mask 1 itself is not fruit
+        rel, msup, comp = region_reliability(v2, _ev())
+        self.assertTrue(rel[0] and rel[1] and msup[3] and not comp[3])
+        r2 = view_pair_evidence(v2, ei, ej, np.full(4, 10.0), _ev(negative_parent_scope="fruit_level"), 4)
+        self.assertTrue(r2["discounted_parent"][0])
+
     def test_bins_deterministic_duplicates_do_not_inflate_and_order_invariant(self):
         """Duplicate views in one direction bin count once; view order does not change the aggregate."""
         from fruit3dgspp.reasoning.instance_pair_evidence import direction_bins, edge_evidence
@@ -232,16 +256,27 @@ class AffinityTests(unittest.TestCase):
         self.assertTrue(conv)
         self.assertAlmostEqual(pi, pi_true, delta=0.02)
         c = signed_cost(A)
-        c2, rec, msg = apply_cost_prior(c, A, "em_prior_shift", "OK")
+        c2, s2, rec, msg = apply_cost_prior(c, A, "em_prior_shift", "OK")
         self.assertEqual(rec["mode"], "em_prior_shift")
         self.assertTrue(np.allclose(c2 - c, np.log(pi / (1 - pi))))
+        self.assertTrue(np.allclose(s2, c2 - c))
         self.assertIn("EM prior shift", msg)
-        c3, rec3, msg3 = apply_cost_prior(c, A, "em_prior_shift", "FALLBACK")
-        self.assertTrue(np.array_equal(c3, c))
+        # exempt edges (reliable repulsive) keep logit A; the prior itself is estimated on A_ref unchanged
+        ex = np.zeros(n, bool)
+        ex[:100] = True
+        c5, s5, rec5, _ = apply_cost_prior(c, A, "em_prior_shift", "OK", exempt=ex)
+        self.assertTrue(np.array_equal(c5[ex], c[ex]) and np.all(s5[ex] == 0))
+        self.assertTrue(np.allclose(c5[~ex], c2[~ex]))
+        self.assertEqual(rec5["exempt_edges"], 100)
+        self.assertAlmostEqual(rec5["pi_same"], rec["pi_same"])
+        with self.assertRaises(ValueError):
+            apply_cost_prior(c, A, "em_prior_shift", "OK", exempt=ex[:5])
+        c3, s3, rec3, msg3 = apply_cost_prior(c, A, "em_prior_shift", "FALLBACK")
+        self.assertTrue(np.array_equal(c3, c) and np.all(s3 == 0))
         self.assertEqual(rec3["mode"], "balanced")
         self.assertIn("skipped", rec3)
         self.assertIn("skipped", msg3)
-        c4, rec4, msg4 = apply_cost_prior(c, A, "balanced", "OK")
+        c4, _, rec4, msg4 = apply_cost_prior(c, A, "balanced", "OK")
         self.assertTrue(np.array_equal(c4, c) and rec4 == {"mode": "balanced"} and msg4 is None)
         with self.assertRaises(ValueError):
             apply_cost_prior(c, A, "other", "OK")
@@ -259,13 +294,11 @@ class PartitionTests(unittest.TestCase):
         # node 6 unsupported touching 0 and 1 but hard-linked to 0 -> stays; node 7 unsupported, one neighbour
         ei = np.array([0, 1, 1, 2, 0, 5, 0, 1, 0, 9])
         ej = np.array([2, 2, 3, 3, 4, 4, 6, 6, 7, 8])
-        local = np.ones(len(ei), bool)
-        hard = np.zeros(len(ei), bool)
-        hard[6] = True
         lab = np.array([0, 0, -1, -1, -1, 1, -1, -1, -1, -1])
         uns = np.zeros(10, bool)
         uns[[2, 3, 4, 6, 7]] = True
-        out, att, passes = attach_unsupported(10, ei, ej, local, hard, lab, uns, max_passes=5)
+        full = PartitionTests._graph(10, [(int(a), int(b), 1.0, True) for a, b in zip(ei, ej)], hard=[6])
+        out, att, passes = attach_unsupported(full, lab, uns, max_passes=5)
         self.assertEqual(out[2], 0)
         self.assertEqual(out[3], 0)
         self.assertEqual(out[4], -1)
@@ -274,14 +307,38 @@ class PartitionTests(unittest.TestCase):
         self.assertTrue(att[2] and att[3] and not att[4] and not att[6] and not att[7])
         self.assertGreaterEqual(passes, 2)
         self.assertTrue(np.array_equal(out[[0, 1, 5]], lab[[0, 1, 5]]))
-        once, _, _ = attach_unsupported(10, ei, ej, local, hard, lab, uns, max_passes=1)
+        once, _, _ = attach_unsupported(full, lab, uns, max_passes=1)
         self.assertEqual(once[2], 0)
         self.assertEqual(once[3], -1)  # needs the second pass
 
+    def test_attachment_checks_lifted_and_same_pass_hard_links_and_verification_retracts(self):
+        """SYNTHETIC: a LIFTED hard link to a member blocks the attachment (the old local-only check missed it);
+        two unsupported nodes hard-linked to each other, both proposed in the same pass, are not both attached;
+        verify_hard retracts the attached endpoint of a remaining violation and refuses a supported one."""
+        from fruit3dgspp.reasoning.contrastive_partition import attach_unsupported, verify_hard
+        # instance 0 = {0, 1, 2}; node 3 touches 0, 1 (local) and is hard-linked to 2 through a LIFTED edge;
+        # nodes 4, 5 both touch 0 and 1 and are hard-linked to each other (local edge)
+        edges = [(0, 1, 2.0, True), (1, 2, 2.0, True), (0, 3, 1.0, True), (1, 3, 1.0, True), (2, 3, -3.0, False),
+                 (0, 4, 1.0, True), (1, 4, 1.0, True), (0, 5, 1.0, True), (1, 5, 1.0, True), (4, 5, -3.0, True)]
+        full = PartitionTests._graph(6, edges, hard=[4, 9])
+        lab = np.array([0, 0, 0, -1, -1, -1])
+        uns = np.array([False, False, False, True, True, True])
+        out, att, _ = attach_unsupported(full, lab, uns, max_passes=3)
+        self.assertEqual(out[3], -1)                                      # lifted hard link to member 2
+        self.assertEqual(int((out[[4, 5]] == 0).sum()), 1)                # only one of the hard-linked pair
+        self.assertEqual(out[4], 0)                                       # node-id order: 4 first
+        # verification: force a violation through an attached node, and one between supported nodes
+        bad = np.array([0, 0, 0, 0, -1, -1])
+        fixed, ret = verify_hard(full, bad, np.array([False, False, False, True, False, False]))
+        self.assertEqual(ret, [3])
+        self.assertEqual(fixed[3], -1)
+        with self.assertRaises(RuntimeError):
+            verify_hard(full, bad, np.zeros(6, bool))
+
 
     @staticmethod
-    def _graph(n, edges, hard=()):
-        """Graph from [(i, j, c, local)]; A = sigmoid(c)."""
+    def _graph(n, edges, hard=(), rep=(), shift=None):
+        """Graph from [(i, j, c, local)]; A = sigmoid(c); rep: DIFFERENT edge indices; shift [E] or None."""
         from fruit3dgspp.reasoning.contrastive_partition import Graph
         ei = np.array([e[0] for e in edges])
         ej = np.array([e[1] for e in edges])
@@ -289,8 +346,62 @@ class PartitionTests(unittest.TestCase):
         loc = np.array([e[3] for e in edges], bool)
         hd = np.zeros(len(edges), bool)
         hd[list(hard)] = True
+        rp = np.zeros(len(edges), bool)
+        rp[list(rep)] = True
         A = 1 / (1 + np.exp(-c))
-        return Graph(n, ei, ej, c, A, np.ones(len(edges)), np.zeros(len(edges)), np.ones(len(edges)), loc, hd)
+        return Graph(n, ei, ej, c, A, np.ones(len(edges)), np.zeros(len(edges)), np.ones(len(edges)), loc, hd,
+                     shift=shift, rep=rp)
+
+    def test_growth_score_adds_the_edge_shift_and_graph_checks_lengths(self):
+        """SYNTHETIC: with a per-edge prior shift the growth score is the affinity with the shift added to the
+        intercept (minimum over the incident edges into the instance); a wrong attribute length fails."""
+        from fruit3dgspp.reasoning.contrastive_partition import _candidate_scores
+        from fruit3dgspp.reasoning.signed_affinity import affinity
+        edges = [(0, 1, 2.0, True), (2, 0, 1.0, True), (2, 1, 1.0, True)]
+        E = np.array([[1.0, 0.0], [1.0, 0.0], [0.6, 0.8]])
+        model = {"b": -1.0, "w_f": 2.0, "w_d": 0.0, "w_v": 0.0}
+        labels = np.array([0, 0, -1])
+        proto = np.array([[1.0, 0.0]])
+        g0 = self._graph(3, edges)
+        g1 = self._graph(3, edges, shift=np.array([0.0, 3.0, 1.5]))
+        a0 = _candidate_scores(g0, 2, labels, E, proto, model)[0][0]
+        a1 = _candidate_scores(g1, 2, labels, E, proto, model)[0][0]
+        self.assertAlmostEqual(a0, float(affinity(0.6, 1.0, 0.0, model)))
+        self.assertAlmostEqual(a1, float(affinity(0.6, 1.0, 0.0, dict(model, b=model["b"] + 1.5))))
+        with self.assertRaises(ValueError):
+            self._graph(3, edges, shift=np.zeros(2))
+
+    def test_split_on_different_cuts_an_instance_only_when_the_objective_improves(self):
+        """SYNTHETIC: two attractive blobs joined by weak positive edges and one DIFFERENT edge of negative cost
+        form one instance; refinement splits it only with split_on_different (no hard link, repulsive fraction
+        below split_min_repulsive_fraction), and only because the cut lowers the objective."""
+        from fruit3dgspp.reasoning.contrastive_partition import objective, refine
+        edges = []
+        for b in (range(0, 8), range(8, 16)):
+            edges += [(i, j, 3.0, True) for i, j in itertools.combinations(b, 2)]
+        edges += [(7, 8, 0.2, True), (6, 9, 0.2, True), (0, 15, -2.0, True)]
+        g = self._graph(16, edges, rep=[len(edges) - 1])
+        lab = np.zeros(16, np.int64)
+        E = np.ones((16, 2)) / np.sqrt(2)
+        model = {"b": 0.0, "w_f": 0.0, "w_d": 0.0, "w_v": 0.0}
+        base = dict(min_core_gaussians=4, core_min_prototype_cosine=-1.0, grow_min_affinity=0.0,
+                    split_min_repulsive_fraction=0.5)
+
+        def quiet(*a):
+            """Silent log."""
+        off = refine(g, lab, np.full(16, 2, np.int8), E, model, _ev(**base), log=quiet)[0]
+        self.assertEqual(len(np.unique(off)), 1)
+        on = refine(g, lab, np.full(16, 2, np.int8), E, model, _ev(split_on_different=True, **base), log=quiet)[0]
+        self.assertNotEqual(on[0], on[15])
+        self.assertEqual(len(np.unique(on[:8])), 1)
+        self.assertEqual(len(np.unique(on[8:])), 1)
+        self.assertLess(objective(g, on)["cost"], objective(g, lab)["cost"])
+        # a DIFFERENT edge whose cut would raise the objective is not split
+        edges2 = edges[:-1] + [(0, 15, 0.5, True)]
+        g2 = self._graph(16, edges2 + [(1, 14, 2.5, True)], rep=[len(edges2) - 1])
+        keep = refine(g2, lab, np.full(16, 2, np.int8), E, model, _ev(split_on_different=True, **base),
+                      log=quiet)[0]
+        self.assertEqual(len(np.unique(keep)), 1)
 
     def test_objective_equals_brute_force_and_refinement_never_worsens(self):
         """objective() equals a brute-force sum; refinement's cost trace never increases; tiny graph oracle."""
@@ -349,6 +460,72 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(lab[6], 1)
         lab2 = grow(g, E, core, model, mv, log=lambda *a: None)[0]
         self.assertTrue(np.array_equal(lab, lab2))
+
+
+class SignedRouteTests(unittest.TestCase):
+    """contrastive_mv.signed_route from real pair evidence (build_pairs) of SYNTHETIC views: the FITTED route."""
+
+    def test_fitted_route_on_synthetic_evidence(self):
+        """SYNTHETIC: two touching spheres of 300 points each, 12 views around them; in each view every
+        front-facing point (crude half-space visibility, no occlusion model) falls in its own sphere's proposal
+        with q = 0.95. Cross-sphere edges get DIFFERENT evidence, so the calibration is FITTED and the signed
+        route runs; each sphere becomes one pure object and no hard cannot-link ends inside an object of the
+        complete graph, both with the EM prior shift (all edges or reliable repulsive edges exempt) and balanced."""
+        from fruit3dgspp.config import DEFAULTS
+        from fruit3dgspp.reasoning import contrastive_mv as CMV
+        from fruit3dgspp.reasoning import instance_pair_evidence as PE
+        rng = np.random.default_rng(0)
+        m = 300
+        pts = []
+        for c in (np.array([-0.5, 0.0, 0.0]), np.array([0.5, 0.0, 0.0])):
+            u = rng.normal(size=(m, 3))
+            pts.append(c + 0.5 * u / np.linalg.norm(u, axis=1, keepdims=True))
+        pts = np.concatenate(pts)
+        own = np.repeat([0, 1], m)
+        n = len(pts)
+        views = []
+        for k in range(12):
+            a = 2 * np.pi * k / 12
+            ctr = np.array([10 * np.cos(a), 6 * np.sin(a), 8 * np.sin(a)])
+            vis = ((pts - pts.mean(0)) @ (ctr / 10)) > -0.2
+            ent = [(int(i), int(own[i]), 0.95) for i in np.nonzero(vis)[0]]
+            views.append(_view(n, ent, 2, center=ctr, z=np.where(vis, 10.0, 0.0), name="v%02d" % k))
+
+        def quiet(*a):
+            """Silent log."""
+        cc = DEFAULTS["contrastive_instances"]
+        d = 8
+        base = rng.normal(size=(2, d))
+        E = base[own] / np.linalg.norm(base, axis=1)[own][:, None] + 0.6 * rng.normal(size=(n, d))
+        E /= np.linalg.norm(E, axis=1, keepdims=True)
+        zsum = sum(v["z"] for v in views).astype(np.float64)
+        for extra in ({"cost_prior": "em_prior_shift"},
+                      {"cost_prior": "em_prior_shift", "cost_prior_scope": "non_repulsive"},
+                      {"cost_prior": "balanced"}):
+            mv = _ev(calibration_min_examples=20, calibration_min_anchors=5, **extra)
+            pairs = CMV.build_pairs(pts, views, mv, log=quiet)
+            evd, ei, ej = pairs["evidence"], pairs["i"], pairs["j"]
+            lab, hard, _ = PE.pseudo_labels(evd, "all", mv)
+            cross = own[ei] != own[ej]
+            self.assertTrue((lab[cross] == -1).any() and not (lab[cross] == 1).any())
+            _, R_mv, U_mv, _ = PE.signed_evidence(evd["S_pos_all"], evd["S_neg_all"], mv["evidence_alpha"],
+                                                  mv["evidence_kappa"])
+            C = (E[ei] * E[ej]).sum(1)
+            sr = CMV.signed_route(n, ei, ej, pairs["type"], pts, C, pairs["d"], E, evd, lab, hard, U_mv, R_mv,
+                                  zsum, mv, cc, log=quiet)
+            info = sr["info"]
+            self.assertEqual(info["calibration"]["status"], "FITTED", extra)
+            self.assertEqual(info["partition"]["mode"], "signed")
+            self.assertEqual(info["partition"]["final_objective_full_graph"]["hard_violations"], 0)
+            if extra.get("cost_prior_scope") == "non_repulsive":
+                self.assertEqual(info["cost_prior"]["exempt_edges"], int((lab == -1).sum()))
+            inst = sr["instance"]
+            ks = np.unique(inst[inst >= 0])
+            self.assertEqual(len(ks), 2, extra)
+            for k in ks:
+                o = own[inst == k]
+                self.assertGreaterEqual(np.bincount(o).max() / len(o), 0.99)
+                self.assertGreaterEqual(len(o), 0.8 * m)
 
 
 @unittest.skipUnless(HAVE_FEATURES, "needs CUDA and the rebuilt rasterizer")
@@ -437,6 +614,27 @@ class ContrastiveMvGpuTests(McmFixture):
             self.assertEqual(sseg["partition"]["final_objective"]["hard_violations"], 0)
         else:
             self.assertEqual(seg["partition"]["final_objective"]["hard_violations"], 0)
+        # every option of the review arms (B4) on the fixture. MEASURED, not asserted: the fixture still has no
+        # DIFFERENT evidence (its cross-fruit edges sit at the contact, where Gaussians straddle both proposals:
+        # q_same ~0.36 > negative_share), so the calibration falls back; the FITTED route is covered by
+        # test_fitted_route_on_synthetic_evidence
+        fl = mvset + ["contrastive_mv.negative_parent_scope=fruit_level", "contrastive_mv.cost_prior=em_prior_shift",
+                      "contrastive_mv.cost_prior_scope=non_repulsive", "contrastive_mv.prior_consistency=all_stages",
+                      "contrastive_mv.split_on_different=true"]
+        b4 = stage_object_extract(self.dataset, self.geometry, self.out, self._cfg(*fl), s["semantic_id"])
+        self.assertEqual(b4["status"], "DONE", b4)
+        seg4 = read_json(os.path.join(b4["output_dir"], "objects.json"))["segmentation"]
+        if seg4["partition"]["mode"] == "signed":
+            self.assertEqual(seg4["partition"]["final_objective_full_graph"]["hard_violations"], 0)
+        objs4, own4, mixed4 = self._check_objects(b4, "contrastive_mv B4 options", strict=False)
+        print("[synthetic fixture, measured] contrastive_mv B4 options: {} objects, mixed {}, coverage {}, DIFFERENT "
+              "edges {}, calibration {}".format(
+                  objs4["predicted_unique_objects"], mixed4, {k: round(v[1], 3) for k, v in sorted(own4.items())},
+                  seg4["evidence"]["different"], seg4["calibration"]["status"]))
+        for ob in objs4["objects"]:
+            own = self.owner[np.asarray(ob["gaussian_ids"])]
+            self.assertTrue((own >= 0).all(), "non-fruit Gaussians in an object")
+            self.assertGreaterEqual((own == np.bincount(own).argmax()).mean(), 0.95)
         again = stage_object_extract(self.dataset, self.geometry, self.out, self._cfg(*mvset), s["semantic_id"],
                                      resume=True)
         self.assertTrue(again["reused"])

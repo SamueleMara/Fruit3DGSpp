@@ -22,7 +22,8 @@ import os
 
 import numpy as np
 
-MV_VERSION = "2"  # 2: adaptive_cc partition when the signed calibration falls back
+MV_VERSION = "3"  # 2: adaptive_cc partition when the signed calibration falls back; 3: prior scope / consistency,
+#                    DIFFERENT-driven splits, full-graph constraint verification
 PAIRS_VERSION = "1"
 EMBEDDING_VERSION = "1"
 
@@ -249,13 +250,85 @@ def _cos(E, i, j):
     return (E[i] * E[j]).sum(1)
 
 
+def signed_route(n, ei, ej, etype, pts, C, D, E, evd, lab, hard, U_mv, R_mv, zsum, mv, cc, log=print):
+    """Signed partition of the ROI graph from its pair evidence (partition_mode signed, arms E3 / E4 / E5):
+    cross-fitted calibration, signed costs under the edge prior, then the signed partition (or the declared
+    fallback partition when the calibration falls back).
+
+    Args: n ROI nodes; ei, ej, etype [E] edges (0 local, 1 lifted); pts [n, 3]; C, D [E] cosine and scale-free
+    distance; E [n, d] unit embeddings; evd pair-evidence dict and lab, hard its all-view pseudo-labels;
+    U_mv, R_mv [E] signed evidence and reliability; zsum [n] summed rendering weight over the views (embedding
+    support); mv, cc the contrastive_mv / contrastive_instances sections.
+    Returns dict instance [n] (-1 unresolved), reason [n], extra (partition.npz arrays), A, c, U_use, hard_use
+    [E] and info (embedding_support, cost_prior, calibration, coefficients, partition).
+    """
+    from fruit3dgspp.reasoning import contrastive_partition as CP
+    from fruit3dgspp.reasoning import instance_pair_evidence as PE
+    from fruit3dgspp.reasoning import signed_affinity as SA
+    info = {}
+    enabled = (bool(mv["use_cosine"]), bool(mv["use_spatial"]), bool(mv["use_multiview"]))
+    U_use = U_mv if enabled[2] else np.zeros(len(ei))
+    # a weakly rendered Gaussian keeps a near-random (untrained) embedding, so its cosine is UNKNOWN, not low:
+    # such nodes are kept out of the calibration, cores, growth and refinement and only attached afterwards
+    unsup = zsum < float(mv["embedding_min_support"])
+    both = ~unsup[ei] & ~unsup[ej]
+    info["embedding_support"] = {"min_support": mv["embedding_min_support"], "unsupported_nodes": int(unsup.sum()),
+                                 "edges_between_supported": int(both.sum()),
+                                 "support_median": float(np.median(zsum)) if n else None}
+    lab_A, _, _ = PE.pseudo_labels(evd, "A", mv)
+    lab_B, _, _ = PE.pseudo_labels(evd, "B", mv)
+    R_A = PE.signed_evidence(evd["S_pos_A"], evd["S_neg_A"], mv["evidence_alpha"], mv["evidence_kappa"])[1]
+    R_B = PE.signed_evidence(evd["S_pos_B"], evd["S_neg_B"], mv["evidence_alpha"], mv["evidence_kappa"])[1]
+    coef, crec = SA.calibrate(ei, ej, pts, C, D, evd, ((np.where(both, lab_A, 0), R_A),
+                                                        (np.where(both, lab_B, 0), R_B)), mv, enabled, log=log)
+    A = SA.affinity(C, D, U_use, coef)
+    c = SA.signed_cost(A)
+    # reliable repulsive edges: a DIFFERENT pseudo-label of the all-view evidence (hard links included)
+    rep_use = (lab == -1) & enabled[2]
+    exempt = rep_use if mv["cost_prior_scope"] == "non_repulsive" else None
+    c, shift, info["cost_prior"], msg = SA.apply_cost_prior(c, A[both & (etype == 0)], mv["cost_prior"],
+                                                            crec.get("status"), exempt=exempt)
+    if msg:
+        log("[contrastive-mv] " + msg)
+    if mv["prior_consistency"] == "all_stages":
+        # one model everywhere: thresholds on A and the growth score read the shifted posterior too
+        A_part, shift_part = 1.0 / (1.0 + np.exp(-np.clip(c, -60, 60))), shift
+    else:
+        A_part, shift_part = A, np.zeros(len(c))
+    info["cost_prior"]["consistency"] = mv["prior_consistency"]
+    hard_use = hard & enabled[2]
+    Rg = R_mv if enabled[2] else np.zeros(len(ei))
+    info["calibration"] = crec
+    info["coefficients"] = coef
+    if crec.get("status") == "FALLBACK" and mv["fallback_partition"] == "adaptive_cc":
+        # without DIFFERENT pseudo-labels the signed costs rest on the uncalibrated bootstrap coefficients,
+        # which cut fruits apart (lemons dev, synthetic fixture): partition with the E2 rule on the same graph
+        loc_inst, reason, pinfo = adaptive_cc(n, ei, ej, etype, C, mv, cc)
+        info["partition"] = dict(pinfo, requested_mode="signed", fallback_reason="calibration FALLBACK: " +
+                                 str(crec.get("reason")))
+        log("[contrastive-mv] calibration FALLBACK -> partition by adaptive_cc (fallback_partition): {} "
+            "objects".format(int(loc_inst.max()) + 1 if (loc_inst >= 0).any() else 0))
+        extra = {"embedding_support": zsum.astype(np.float32)}
+    else:
+        b = both
+        g = CP.Graph(n, ei[b], ej[b], c[b], A_part[b], Rg[b], U_use[b], D[b], (etype == 0)[b], hard_use[b],
+                     shift=shift_part[b], rep=rep_use[b])
+        full = CP.Graph(n, ei, ej, c, A_part, Rg, U_use, D, etype == 0, hard_use, shift=shift_part, rep=rep_use)
+        pres = CP.signed_partition(g, E, coef, mv, log=log, unsupported=unsup, full=full)
+        loc_inst, reason = pres["instance"], pres["reason"]
+        info["partition"] = dict(pres["info"], mode="signed")
+        extra = {"core": pres["core"], "grown": pres["grown"], "origin": pres["origin"],
+                 "margin": pres["margin"], "embedding_support": zsum.astype(np.float32)}
+    return {"instance": loc_inst, "reason": reason, "extra": extra, "A": A, "c": c, "U_use": U_use,
+            "hard_use": hard_use, "info": info}
+
+
 def extract_contrastive_mv_instances(dataset, out, cfg, srec, sem, cams, gaussians, pipe, means, g_hash, c_hash,
                                      log=print):
     """Backend "contrastive_mv" of object-extract -> dict instance [N], semantic_class [N] (unchanged), reason
     [N] (contrastive_partition.REASONS), features [F, D], fruit_idx [F], info, files, arrays (npz payloads)."""
     from fruit3dgspp.features import mcm_regions as MR
     from fruit3dgspp.io import write_json
-    from fruit3dgspp.reasoning import contrastive_partition as CP
     from fruit3dgspp.reasoning import instance_pair_evidence as PE
     from fruit3dgspp.reasoning import semantic_classes as SC
     from fruit3dgspp.reasoning import signed_affinity as SA
@@ -294,7 +367,8 @@ def extract_contrastive_mv_instances(dataset, out, cfg, srec, sem, cams, gaussia
     pkeys = ("spacing_k", "graph_k", "max_local_distance", "mutual_graph", "lifted_edges", "lifted_search_k",
              "max_lifted_per_node", "max_lifted_distance", "observation_min_mass", "observation_min_omega",
              "observation_min_known", "region_min_known", "region_min_fruit_share", "region_min_quality",
-             "dominant_region_min", "negative_parent_rule", "view_bin_degrees", "calibration_blocks")
+             "dominant_region_min", "negative_parent_rule", "negative_parent_scope", "view_bin_degrees",
+             "calibration_blocks")
     pdig = _digest({"pairs_version": PAIRS_VERSION, "obs": obs_dig if needs_evidence else None,
                     "settings": {k: mv[k] for k in pkeys}})
     ppath = os.path.join(odir, "pairs_{}.npz".format(pdig[:10]))
@@ -369,53 +443,15 @@ def extract_contrastive_mv_instances(dataset, out, cfg, srec, sem, cams, gaussia
     elif mode == "adaptive_cc":
         loc_inst, reason, info["partition"] = adaptive_cc(n, ei, ej, etype, C, mv, cc)
     else:
-        enabled = (bool(mv["use_cosine"]), bool(mv["use_spatial"]), bool(mv["use_multiview"]))
-        U_use = U_mv if enabled[2] else np.zeros(len(ei))
-        # embedding support: total rendering contribution over the views; a weakly rendered Gaussian keeps a
-        # near-random (untrained) embedding, so its cosine is UNKNOWN, not low: such nodes are kept out of the
-        # calibration, cores, growth and refinement and only attached afterwards (contrastive_partition)
+        # embedding support: total rendering contribution over the views (see signed_route)
         zsum = np.zeros(n)
         for v in views:
             np.add.at(zsum, v["z_idx"], v["z"].astype(np.float64))
-        unsup = zsum < float(mv["embedding_min_support"])
-        both = ~unsup[ei] & ~unsup[ej]
-        info["embedding_support"] = {"min_support": mv["embedding_min_support"], "unsupported_nodes": int(unsup.sum()),
-                                     "edges_between_supported": int(both.sum()),
-                                     "support_median": float(np.median(zsum)) if n else None}
-        lab_A, _, _ = PE.pseudo_labels(evd, "A", mv)
-        lab_B, _, _ = PE.pseudo_labels(evd, "B", mv)
-        R_A = PE.signed_evidence(evd["S_pos_A"], evd["S_neg_A"], mv["evidence_alpha"], mv["evidence_kappa"])[1]
-        R_B = PE.signed_evidence(evd["S_pos_B"], evd["S_neg_B"], mv["evidence_alpha"], mv["evidence_kappa"])[1]
-        coef, crec = SA.calibrate(ei, ej, pts, C, D, evd, ((np.where(both, lab_A, 0), R_A),
-                                                            (np.where(both, lab_B, 0), R_B)), mv, enabled, log=log)
-        A = SA.affinity(C, D, U_use, coef)
-        c = SA.signed_cost(A)
-        c, info["cost_prior"], msg = SA.apply_cost_prior(c, A[both & (etype == 0)], mv["cost_prior"],
-                                                         crec.get("status"))
-        if msg:
-            log("[contrastive-mv] " + msg)
-        hard_use = hard & enabled[2]
-        Rg = R_mv if enabled[2] else np.zeros(len(ei))
-        info["calibration"] = crec
-        info["coefficients"] = coef
-        if crec.get("status") == "FALLBACK" and mv["fallback_partition"] == "adaptive_cc":
-            # without DIFFERENT pseudo-labels the signed costs rest on the uncalibrated bootstrap coefficients,
-            # which cut fruits apart (lemons dev, synthetic fixture): partition with the E2 rule on the same graph
-            loc_inst, reason, pinfo = adaptive_cc(n, ei, ej, etype, C, mv, cc)
-            info["partition"] = dict(pinfo, requested_mode=mode, fallback_reason="calibration FALLBACK: " +
-                                     str(crec.get("reason")))
-            log("[contrastive-mv] calibration FALLBACK -> partition by adaptive_cc (fallback_partition): {} "
-                "objects".format(int(loc_inst.max()) + 1 if (loc_inst >= 0).any() else 0))
-            extra = {"embedding_support": zsum.astype(np.float32)}
-        else:
-            b = both
-            g = CP.Graph(n, ei[b], ej[b], c[b], A[b], Rg[b], U_use[b], D[b], (etype == 0)[b], hard_use[b])
-            pres = CP.signed_partition(g, E, coef, mv, log=log, unsupported=unsup,
-                                       full_edges=(ei, ej, etype == 0, hard_use))
-            loc_inst, reason = pres["instance"], pres["reason"]
-            info["partition"] = dict(pres["info"], mode=mode)
-            extra = {"core": pres["core"], "grown": pres["grown"], "origin": pres["origin"],
-                     "margin": pres["margin"], "embedding_support": zsum.astype(np.float32)}
+        sr = signed_route(n, ei, ej, etype, pts, C, D, E, evd, lab, hard, U_mv, R_mv, zsum, mv, cc, log=log)
+        loc_inst, reason, extra = sr["instance"], sr["reason"], sr["extra"]
+        for k in ("embedding_support", "cost_prior", "calibration", "coefficients", "partition"):
+            info[k] = sr["info"][k]
+        A, c, U_use, hard_use, coef = sr["A"], sr["c"], sr["U_use"], sr["hard_use"], sr["info"]["coefficients"]
         arrays["instance_affinity"] = {"i": ei, "j": ej, "type": etype, "cosine": C.astype(np.float32),
                                        "distance": D.astype(np.float32), "A_mv": A_mv.astype(np.float32),
                                        "R_mv": R_mv.astype(np.float32), "U_mv": U_use.astype(np.float32),

@@ -1287,3 +1287,16 @@ Spec `Fruit3DGSpp_CODEX_Multiview_Contrastive_Clustering.md`; full report with e
 - tree01 still merges touching apples (170 merges on dev); on tree01 alone EM with gate 0.7 was better (0.357
   vs 0.327 dev). E5 only on multifruit2 (0.769, below E4 0.833); E6 not implemented.
 - Runner default unchanged (`instances`); step `instances_mv` runs the new backend. Tests: 368 OK, 2 skipped.
+
+## 2026-12-29: review of 14f32dd (contrastive_mv) checked, fixes measured (uncommitted)
+
+All five review claims hold in the code (details and numbers: `notes/fruit3dgspp_multiview_clustering_report.md`
+section 11). Added: attachment over lifted / same-pass hard links with full-graph verification (always on), and
+opt-in `negative_parent_scope`, `cost_prior_scope`, `prior_consistency`, `split_on_different`, plus
+`contrastive_mv.signed_route` (CPU-testable signed branch). Arms B0-B4 / S2-S4 on dev (rule declared first): none
+improves the mean; fruit-level parent scope helps tree01 (+0.010) but splits multifruit2 fruits (-0.109); the
+shifted model everywhere over-segments multifruit2. Pick by the rule: S2 (tie with B0); test identical to the
+previous pick (tree01 0.323, multifruit2 0.763, lemons 0.909). Dev diagnostic with proxy edge labels from the
+reference masks: 84 % of tree01 merge edges carry no reliable pair evidence and the embedding barely separates
+touching apples (merge-edge cosine median 0.39), so the bottleneck is evidence / features at contacts, not the
+partition. B5 (multi-view embedding on tree01) not run.

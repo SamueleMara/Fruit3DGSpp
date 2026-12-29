@@ -2,7 +2,9 @@
 
 Spec: Fruit3DGSpp_CODEX_Multiview_Contrastive_Clustering.md section 8. Pure numpy / python on the sparse ROI graph
 (nodes = ROI-local fruit Gaussians; edges local or lifted, each with the signed cost c_ij of
-reasoning.signed_affinity, affinity A_ij, hard cannot-link flag, distance D_ij, evidence U_ij and reliability R_ij).
+reasoning.signed_affinity, affinity A_ij, hard cannot-link flag, distance D_ij, evidence U_ij, reliability R_ij,
+the prior log-odds shift s_ij already contained in c_ij and A_ij (0 unless prior_consistency is all_stages) and a
+DIFFERENT pseudo-label flag).
 
 Objective (8.1) on the ASSIGNED nodes: minimise sum c_ij x_ij (x_ij = 1 when i, j are in different instances),
 equivalently the disagreement cost (positive cost across instances + |negative cost| inside instances), subject
@@ -20,7 +22,8 @@ low-evidence.
 Growth (8.3): synchronous deterministic passes. An unassigned node reaches core k only through a LOCAL edge;
 candidate k is rejected on any hard cannot-link to its members (members added in the same pass included). Score
 A(i, k) = the fitted affinity of (cosine to the anchored prototype of k, minimum distance over local edges into k,
-reliability-weighted mean U of the incident edges into k). Accepted when A >= grow_min_affinity, directional
+reliability-weighted mean U of the incident edges into k), with min s_ij over those edges added to the intercept
+(one model with the edge costs; 0 without a shift). Accepted when A >= grow_min_affinity, directional
 support G = sum c / sum |c| over the incident edges into k is > 0 (so the signed gain is positive) and the margin
 to the second eligible core is >= grow_margin. Prototype of k = normalise(normalise(core mean) + normalise(current
 mean)) (anchored, against drift through touching fruits). Up to grow_max_passes passes, until nothing changes.
@@ -29,10 +32,17 @@ Refinement (8.4), <= refine_max_sweeps sweeps of: merge of adjacent instances wh
 objective improvement), positive fraction >= core_min_positive_fraction, prototype cosine >=
 core_min_prototype_cosine and no hard link; reassignment of non-core boundary nodes with a strictly negative exact
 objective delta, no hard link and A >= grow_min_affinity; two-anchor split of instances with internal repulsive
-fraction >= split_min_repulsive_fraction or an internal hard link (anchors = the most repulsive internal pair,
-hard first; positive local edges drive a two-source competitive assignment; accepted only when the cut cost is
-negative, i.e. the objective strictly improves, and both sides keep >= min_core_gaussians). Remaining hard
-contradictions inside an instance retract the endpoint with the lower support to unresolved.
+fraction >= split_min_repulsive_fraction, an internal hard link or (split_on_different) an internal DIFFERENT
+edge (anchors = the most repulsive internal pair among hard, then DIFFERENT, then negative edges; positive local
+edges drive a two-source competitive assignment; accepted only when the cut cost is negative, i.e. the objective
+strictly improves, and both sides keep >= min_core_gaussians). Remaining hard contradictions inside an instance
+retract the endpoint with the lower support to unresolved.
+
+Attachment (embedding-unsupported nodes, kept out of the steps above): local edges propose the instance, every
+hard cannot-link of the COMPLETE graph (local and lifted) is checked against the members at commit time, so two
+nodes attached in the same pass are checked against each other. The final labels are then verified on the
+complete graph: a remaining hard contradiction retracts its attached endpoint (none can involve two supported
+nodes, the refinement already removed those); the objective is reported on the complete graph as well.
 
 Finalise (8.5): instances >= min_object_gaussians become objects (ids by size desc, ties by smallest node id).
 """
@@ -41,7 +51,7 @@ import heapq
 
 import numpy as np
 
-PARTITION_VERSION = "1"
+PARTITION_VERSION = "2"  # 2: per-edge shift / DIFFERENT flags, full-graph attachment checks
 REASONS = {0: "accepted", 1: "instance_below_min_object_gaussians", 2: "not_reached_by_any_core",
            3: "growth_low_affinity_or_support", 4: "growth_ambiguous_margin", 5: "growth_hard_cannot_link",
            6: "hard_contradiction_retracted", 7: "no_core_in_scene", 8: "embedding_unsupported_not_attached"}
@@ -58,13 +68,20 @@ def _unit(x):
 class Graph(object):
     """Sparse signed ROI graph with undirected adjacency (CSR over both edge directions)."""
 
-    def __init__(self, n, ei, ej, c, A, R, U, D, local, hard):
-        """Store int64 endpoints, signed costs and edge attributes; build the adjacency (indptr, nbr, eid)."""
+    def __init__(self, n, ei, ej, c, A, R, U, D, local, hard, shift=None, rep=None):
+        """Store int64 endpoints, signed costs and edge attributes; build the adjacency (indptr, nbr, eid).
+        shift [E]: prior log-odds shift contained in c and A (None: 0); rep [E] bool: DIFFERENT pseudo-label."""
         self.n = int(n)
         self.ei, self.ej = np.asarray(ei, np.int64), np.asarray(ej, np.int64)
+        E = len(self.ei)
         self.c, self.A = np.asarray(c, np.float64), np.asarray(A, np.float64)
         self.R, self.U, self.D = np.asarray(R, np.float64), np.asarray(U, np.float64), np.asarray(D, np.float64)
         self.local, self.hard = np.asarray(local, bool), np.asarray(hard, bool)
+        self.shift = np.zeros(E) if shift is None else np.asarray(shift, np.float64)
+        self.rep = np.zeros(E, bool) if rep is None else np.asarray(rep, bool)
+        for name in ("c", "A", "R", "U", "D", "local", "hard", "shift", "rep"):
+            if len(getattr(self, name)) != E:
+                raise ValueError("Graph.{} has {} entries for {} edges".format(name, len(getattr(self, name)), E))
         src = np.concatenate([self.ei, self.ej])
         dst = np.concatenate([self.ej, self.ei])
         eid = np.concatenate([np.arange(len(self.ei)), np.arange(len(self.ei))])
@@ -210,7 +227,8 @@ def _candidate_scores(g, u, labels, E, proto, model):
         Rs = float(g.R[e].sum())
         Uk = float((g.R[e] * g.U[e]).sum() / Rs) if Rs > 0 else 0.0
         Dk = float(g.D[e][loc].min()) if loc.any() else float(g.D[e].min())
-        A = float(affinity(float(E[u] @ proto[k]), Dk, Uk, model))
+        sk = float(g.shift[e].min())
+        A = float(affinity(float(E[u] @ proto[k]), Dk, Uk, dict(model, b=model["b"] + sk) if sk else model))
         out[int(k)] = (A, G, sc, bool(g.hard[e].any()), bool(loc.any()))
     return out
 
@@ -398,9 +416,10 @@ def refine(g, labels, origin, E, model, mv, log=print):
             ab = np.abs(g.c[ek]).sum()
             rep = -g.c[ek][g.c[ek] < 0].sum() / max(ab, 1e-12)
             hk = ek[g.hard[ek]]
-            if rep < mv["split_min_repulsive_fraction"] and not hk.size:
+            dk = ek[g.rep[ek]] if mv["split_on_different"] else ek[:0]
+            if rep < mv["split_min_repulsive_fraction"] and not hk.size and not dk.size:
                 continue
-            pool = hk if hk.size else ek[g.c[ek] < 0]
+            pool = hk if hk.size else (dk if dk.size else ek[g.c[ek] < 0])
             if not pool.size:
                 continue
             e0 = pool[np.lexsort((g.ej[pool], g.ei[pool], g.c[pool]))[0]]
@@ -445,37 +464,68 @@ def refine(g, labels, origin, E, model, mv, log=print):
     return labels, origin, retracted, events, trace
 
 
-def attach_unsupported(n, ei, ej, local, hard, labels, unsupported, max_passes):
+def attach_unsupported(full, labels, unsupported, max_passes):
     """Attach embedding-unsupported nodes (their cosine is unknown, not low) to an instance only when every
-    assigned local neighbour belongs to that one instance (>= 2 such neighbours) and no hard cannot-link joins
-    them; repeated passes let attachments propagate. -> (labels, attached [n] bool, passes)."""
+    assigned local neighbour belongs to that one instance (>= 2 such neighbours) and no hard cannot-link of the
+    complete graph `full` (local or lifted) joins the node to a member of that instance. Proposals of a pass are
+    computed from the labels before the pass, then committed in node-id order against the current members, so two
+    nodes attached in the same pass are checked against each other; repeated passes let attachments propagate.
+    -> (labels, attached [n] bool, passes)."""
     lab = np.asarray(labels, np.int64).copy()
-    att = np.zeros(n, bool)
-    ei, ej = np.asarray(ei, np.int64)[local], np.asarray(ej, np.int64)[local]
-    hard_l = np.asarray(hard, bool)[local]
+    att = np.zeros(full.n, bool)
+    loc = full.local
+    ei, ej = full.ei[loc], full.ej[loc]
+    hard_nb = {}
+    for e in np.nonzero(full.hard)[0]:
+        a, b = int(full.ei[e]), int(full.ej[e])
+        hard_nb.setdefault(a, []).append(b)
+        hard_nb.setdefault(b, []).append(a)
     passes = 0
     for passes in range(1, int(max_passes) + 1):
         la, lb = lab[ei], lab[ej]
         cand = []
         for u_side, lu, lv in ((ei, la, lb), (ej, lb, la)):
             m = unsupported[u_side] & (lu < 0) & (lv >= 0)
-            cand.append(np.stack([u_side[m], lv[m], hard_l[m]], 1))
-        cand = np.concatenate(cand) if cand else np.zeros((0, 3), np.int64)
+            cand.append(np.stack([u_side[m], lv[m]], 1))
+        cand = np.concatenate(cand) if cand else np.zeros((0, 2), np.int64)
         if not len(cand):
             break
-        order = np.lexsort((cand[:, 1], cand[:, 0]))
-        cand = cand[order]
+        cand = cand[np.lexsort((cand[:, 1], cand[:, 0]))]
         start = np.concatenate([[0], np.nonzero(np.diff(cand[:, 0]))[0] + 1, [len(cand)]])
         new = 0
-        for s, e in zip(start[:-1], start[1:]):
-            u, ks, hd = cand[s, 0], cand[s:e, 1], cand[s:e, 2]
-            if e - s >= 2 and ks.min() == ks.max() and not hd.any():
-                lab[u] = ks[0]
-                att[u] = True
-                new += 1
+        for s0, e0 in zip(start[:-1], start[1:]):
+            u, ks = int(cand[s0, 0]), cand[s0:e0, 1]
+            if e0 - s0 < 2 or ks.min() != ks.max():
+                continue
+            k = int(ks[0])
+            if any(lab[v] == k for v in hard_nb.get(u, ())):
+                continue
+            lab[u] = k
+            att[u] = True
+            new += 1
         if not new:
             break
     return lab, att, passes
+
+
+def verify_hard(full, labels, attached):
+    """Retract attached endpoints of hard cannot-links inside an instance of the complete graph (in edge order;
+    the attached endpoint, the later node id when both are attached). A violation between two non-attached
+    nodes cannot occur after refine() and raises. -> (labels, retracted node list)."""
+    lab = np.asarray(labels, np.int64).copy()
+    out = []
+    for e in np.nonzero(full.hard)[0]:
+        a, b = int(full.ei[e]), int(full.ej[e])
+        if lab[a] < 0 or lab[a] != lab[b]:
+            continue
+        cand = [x for x in (a, b) if attached[x]]
+        if not cand:
+            raise RuntimeError("hard cannot-link {}-{} inside instance {} between supported nodes".format(
+                a, b, lab[a]))
+        u = max(cand)
+        lab[u] = -1
+        out.append(u)
+    return lab, out
 
 
 def finalize(labels, min_size):
@@ -500,12 +550,15 @@ def threshold_components(n, ei, ej, keep, min_size):
     return finalize(lab, min_size)[0]
 
 
-def signed_partition(g, E, model, mv, log=print, unsupported=None, full_edges=None):
-    """Cores -> (optional) growth -> refinement -> attachment of embedding-unsupported nodes -> finalise.
+def signed_partition(g, E, model, mv, log=print, unsupported=None, full=None):
+    """Cores -> (optional) growth -> refinement -> attachment of embedding-unsupported nodes -> verification on
+    the complete graph -> finalise.
 
     g: graph over the embedding-supported nodes' edges (edges touching unsupported nodes removed);
-    unsupported [n] bool and full_edges (ei, ej, local, hard) of the complete graph for the attachment step.
-    Returns dict instance, core, grown (labels before refinement), origin, margin, reason, info."""
+    unsupported [n] bool and full: the Graph of the complete edge set (attachment, verification, objective;
+    None: g is complete). Returns dict instance, core, grown (labels before refinement), origin, margin, reason,
+    info."""
+    full = g if full is None else full
     core, cinfo, crecs = discover_cores(g, E, mv)
     log("[contrastive-mv] cores: {} ({} nodes; {} low-evidence), unions tried {}, blocked: hard {}, sign/fraction "
         "{}, prototype {}".format(cinfo["cores"], cinfo["core_nodes"], cinfo["low_evidence_cores"],
@@ -522,14 +575,18 @@ def signed_partition(g, E, model, mv, log=print, unsupported=None, full_edges=No
     for u, code in retracted.items():
         reason[u] = code
     ainfo = {"unsupported_nodes": 0}
+    att = np.zeros(g.n, bool)
     if unsupported is not None and unsupported.any():
-        fi, fj, floc, fhard = full_edges
-        lab, att, npass = attach_unsupported(g.n, fi, fj, floc, fhard, lab, unsupported, mv["grow_max_passes"])
+        lab, att, npass = attach_unsupported(full, lab, unsupported, mv["grow_max_passes"])
         origin[att] = 4
         reason[unsupported & ~att] = 8
         ainfo = {"unsupported_nodes": int(unsupported.sum()), "attached": int(att.sum()), "passes": npass}
         log("[contrastive-mv] embedding-unsupported nodes: {} of which {} attached (unanimous local neighbours)"
             .format(ainfo["unsupported_nodes"], ainfo["attached"]))
+    lab, vret = verify_hard(full, lab, att)
+    for u in vret:
+        origin[u], reason[u] = 0, 6
+    ainfo["retracted_by_full_graph_verification"] = len(vret)
     inst, small = finalize(lab, mv["min_object_gaussians"])
     reason[small] = 1
     reason[inst >= 0] = 0
@@ -540,6 +597,7 @@ def signed_partition(g, E, model, mv, log=print, unsupported=None, full_edges=No
                 t: sum(ev["event"] == t for ev in events) for t in ("merge", "reassign", "split",
                                                                     "retract_hard_contradiction")},
             "objective_trace": rtrace, "final_objective": objective(g, inst),
+            "final_objective_full_graph": objective(full, inst),
             "unresolved_reasons": {REASONS[k]: int(((inst < 0) & (reason == k)).sum()) for k in REASONS if k}}
     return {"instance": inst, "core": core, "grown": grown, "origin": origin, "margin": margin, "reason": reason,
             "info": info}

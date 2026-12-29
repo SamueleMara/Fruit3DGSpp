@@ -176,3 +176,108 @@ Modified: `run_fruit3dgspp.py` (`--compare-object-id`, region id for contrastive
 New: `configs/fruit3dgspp/contrastive_mv.yaml`, `src/fruit3dgspp/contrastive_debug.py`,
 `src/fruit3dgspp/reasoning/{contrastive_mv,contrastive_partition,instance_pair_evidence,signed_affinity}.py`,
 `tests/fruit3dgspp/test_contrastive_mv.py`, this report.
+
+## 11. Follow-up to the external review of commit 14f32dd (2026-12-29)
+
+### 11.1 Review claims checked against the code (all five hold)
+
+| claim | verdict | measured on tree01 (`obj_contrastive_mv_99574c9bb8`) |
+|---|---|---|
+| EM shift is large | yes | pi 0.992, +4.80 log-odds; DIFFERENT edges with c < 0: 95 % before, 23 % after; hard: 98 % -> 27 % |
+| shared-parent rule suppresses negatives under composite parents | yes (the code only checked fruit-supported, not fruit-level as spec 5.2 asks) | 50,932 edges lost negative views to it, 25,769 of them all; 69,198 edges kept any negative bin |
+| stages read different models | yes | cores: unshifted A for strong edges, shifted c for merges; growth: unshifted coefficients for A, shifted c for support |
+| attachment ignores lifted hard links | yes (correctness gap) | 0 hard links inside a final instance on tree01, so not the cause of the merges |
+| `instances_mv` needs the `instances` embedding | yes | `scene_runner.py` passes `embedding_source=<instances object>` |
+
+One reading of the review was not supported by its own table: the EM shift raised tree01 dev F1 at prototype
+threshold 0.7 (0.341 -> 0.357); the pick's lower tree01 score came from threshold 0.3, which multifruit2 needed.
+
+### 11.2 Changes (code; defaults keep the previous behaviour unless stated)
+
+- Attachment fix (always on, `PARTITION_VERSION` 2): `attach_unsupported` checks every hard link of the complete
+  graph (local and lifted) against the members at commit time (node-id order, so nodes attached in one pass are
+  checked against each other); `verify_hard` then retracts any remaining violation's attached endpoint on the
+  complete graph; `final_objective_full_graph` is recorded next to `final_objective`.
+- `contrastive_mv.negative_parent_scope`: `fruit_supported` (previous) | `fruit_level` (composite parents no
+  longer discount; pair-evidence cache key only, the observation cache is kept).
+- `contrastive_mv.cost_prior_scope`: `all_edges` (previous) | `non_repulsive` (DIFFERENT edges keep logit A).
+- `contrastive_mv.prior_consistency`: `cost_only` (previous) | `all_stages` (A = sigmoid(shifted c) in every stage;
+  growth adds the minimum incident edge shift to the intercept).
+- `contrastive_mv.split_on_different`: refinement also tries objective-improving splits on internal DIFFERENT edges.
+- `contrastive_mv.signed_route`: the signed branch of the backend as one function (calibration, prior, partition),
+  so it is testable without the renderer.
+
+### 11.3 Arms (selection rule declared before any arm was implemented or scored)
+
+Rule: highest mean dev instance F1 over the three scenes, union IoU >= B0 - 0.02 everywhere, ties (< 0.01) by
+fewer merges; test views once for the pick and B0. Dev instance F1 / union IoU:
+
+| arm | tree01 (43) | multifruit2 (10) | lemons (7) | mean F1 |
+|---|---|---|---|---|
+| B0 previous pick + attachment fix | 0.327 / 0.512 | 0.833 / 0.765 | 0.821 / 0.703 | 0.660 |
+| B1 + fruit-level parent scope | 0.337 / 0.509 | 0.724 / 0.772 | 0.821 / 0.703 | 0.627 |
+| B2 B1 + repulsive edges exempt from the shift | 0.337 / 0.509 | 0.724 / 0.772 | 0.821 / 0.703 | 0.627 |
+| B3 B2 + shifted model in every stage | 0.335 / 0.514 | 0.601 / 0.759 | 0.821 / 0.703 | 0.586 |
+| B4 B3 + DIFFERENT-driven splits | 0.335 / 0.514 | 0.601 / 0.759 | 0.821 / 0.703 | 0.586 |
+| S2 B0 + repulsive edges exempt only | 0.328 / 0.512 | 0.833 / 0.765 | 0.821 / 0.703 | 0.661 |
+| S3 B0 + shifted model in every stage only | 0.321 / 0.516 | 0.631 / 0.776 | 0.821 / 0.703 | 0.591 |
+| S4 B0 + DIFFERENT-driven splits only | 0.327 / 0.512 | 0.833 / 0.765 | 0.821 / 0.703 | 0.660 |
+
+- B0 reproduces the previous pick exactly (the attachment fix changes no score).
+- B1 raises DIFFERENT edges (tree01 2,939 -> 4,731; multifruit2 336 -> 709) and cuts tree01 merges 170 -> 137, but
+  splits multifruit2 fruits (9 split references): SAM fragments of one fruit now give negatives.
+- Exempting DIFFERENT edges from the shift changes no partition on any scene (B1 = B2, B0 ~ S2).
+- The shifted model in every stage over-segments multifruit2 (15-16 objects per view against 8).
+- DIFFERENT-driven splits are never accepted: in B4, 223 DIFFERENT edges sit inside 41 instances, but every cut
+  crosses boundary edges made strongly attractive by the shift, so the objective rises.
+- lemons: identical in every arm (no DIFFERENT evidence -> calibration FALLBACK -> adaptive_cc).
+
+Pick by the rule: S2 (tie with B0 within 0.01, 170 against 172 merges). Test views (once):
+
+| scene | B0 F1 / IoU | S2 F1 / IoU |
+|---|---|---|
+| tree01 | 0.322 / 0.509 | 0.323 / 0.509 |
+| multifruit2 | 0.763 / 0.731 | 0.763 / 0.731 |
+| lemons | 0.909 / 0.696 | 0.909 / 0.696 |
+
+S2 is not an improvement in any meaningful sense; it is the rule's tie-break.
+
+### 11.4 Where the tree01 merges come from (dev diagnostic, evaluation only)
+
+Proxy edge labels from the Grounded-SAM instance masks of the 43 dev views (an edge is reference-DIFFERENT when its
+endpoints hold >= 80 % of their compositing weight in distinct instances in >= 2 views and >= 80 % of the
+co-assigned views; unverified masks, so proxy labels). On B0, 448 reference-DIFFERENT edges end inside one object:
+
+| their pseudo-label | edges |
+|---|---|
+| UNKNOWN (insufficient 211, conflicting 122, observed without reliable region 43, parent discount 0) | 376 (84 %) |
+| SAME (wrong evidence) | 57 (13 %) |
+| DIFFERENT (ignored by the partition) | 15 (3 %) |
+
+97.8 % of them have a positive cost (median +4.59), almost all of it the +4.80 shift. The pseudo-labels that exist
+agree with the reference: of 884 DIFFERENT edges with a reference label 864 are reference-DIFFERENT; of 228,253
+SAME edges 66 are reference-DIFFERENT.
+
+Cues on the proxy-labelled local edges: balanced A medians 0.857 (same apple) / 0.405 (two apples) / 0.523 (merge
+edges), AUC 0.95; cosine 0.737 / 0.240 / 0.392. A calibration on cosine + distance only (production `calibrate`,
+U disabled) is no better (merge edges below 0.5: 43 % against 47 %). The EM prior per evidence stratum degenerates
+(SAME 1.000, DIFFERENT 0.000) and stays positive on the UNKNOWN strata (+2.2 / +0.7 / -0.2), so it was not run.
+
+Conclusion: on tree01 the bottleneck is evidence and features at the contacts, not the partition. Touching
+apples' contact edges carry no reliable multi-view evidence (their Gaussians straddle both SAM proposals; the same
+holds on the synthetic fixture, q_same ~0.36 on its cross-fruit edges) and the embedding barely separates them,
+while the per-edge prior shift (counted once per edge, so k times along a boundary of k edges) makes them attractive.
+
+### 11.5 Tests
+
+New: fruit-level scope (composite parent keeps the negative, non-composite parent still discounts), per-edge
+exemption of the prior shift, attachment over lifted and same-pass hard links plus `verify_hard`, growth score
+with the edge shift, DIFFERENT-driven split only when the objective improves, and `test_fitted_route_on_synthetic_evidence`
+(two touching SYNTHETIC spheres, real `build_pairs` evidence: calibration FITTED, 2 pure objects, 0 hard violations
+on the complete graph, with the shift on all edges, with exemption, and balanced). The GPU fixture runs the B4
+options as a measured check: still no DIFFERENT evidence there, so the FITTED route is covered by the CPU test.
+
+### 11.6 Not done
+
+B5 (multi-view-trained embedding on tree01) not run; runner default unchanged; embedding training still lives in
+the `instances` step, so `instances_mv` cannot replace it without moving that training into its own step.
