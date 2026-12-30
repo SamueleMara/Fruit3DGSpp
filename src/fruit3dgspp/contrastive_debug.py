@@ -22,6 +22,19 @@ Outputs (under the debug folder, listed in the manifest and the gallery index):
       final ids, membership origin, unresolved-reason map, compare final / compare embedding, and one panel.
 Difficult views: debug.instance_problem_views feature views with the most unresolved fruit Gaussian centres
 projected in front of the camera (occlusion ignored; declared proxy), added after the evenly spaced views.
+
+Contact refinement (contrastive_mv with contact_refine.enabled; contact.npz present), sub-layer contrastive/contact/
+(contact refinement spec section 10):
+  columns contact_coarse_id, contact_anchor_id, contact_candidate, contact_purity, contact_split_unresolved.
+  contact/edges_base.ply / edges_effective.ply   induced graph edges inside candidate objects, coloured by the
+      sign of the balanced base cost and of the effective (prior-shifted) cost of the coarse partition in two
+      separate files: green > 0, red < 0, cyan hard; per edge both costs, cosine, R_mv, pseudo-label, type.
+  contact/anchor_relations.ply   one line per tested anchor pair between the anchor centroids: green SAME, red
+      DIFFERENT, grey UNKNOWN, cyan hard; fields label, bins of each vote type, prototype cosine, object.
+  contact/candidates.json + contact/cand_<object>/<view>.png   the selected candidates (every accepted split, then
+      rejected ones by decision, capped at debug.contact_candidates; plus the candidates rendered largest in the named
+      debug.contact_views): decision, sizes, verification summary, and crops in up to 3 views (the verification
+      views first) of RGB, SAM smallest labels, interior weights, coarse object, anchors and final ids.
 """
 
 import hashlib
@@ -377,7 +390,12 @@ def contrastive_layer(wr, manifest, cfg, out, object_id, orec, sel, photos, cams
             tiles = [Vz.caption(rgb, "RGB {} ({})".format(cam.image_name, role))] + [Vz.caption(im, cap)
                                                                                      for _, im, cap in imgs]
             wr.png(vd + "panel.png", _tile_grid(tiles, 4), layer="contrastive", view=cam.image_name, role=role)
+    crec = None
+    cpath = os.path.join(objects_dir(out, object_id), "contact.npz")
+    if os.path.isfile(cpath):
+        crec = contact_layer(wr, cfg, out, orec, cpath, aff, fidx, cams, gaussians, pipe, means, final, log)
     manifest["layers"]["contrastive"] = {
+        "contact": crec,
         "status": "DONE", "backend": orec["backend"], "object_id": object_id, "compare_object_id": compare_id,
         "embedding_basis": {"hash": basis["hash"], "explained_variance": basis["explained_variance"].tolist(),
                             "samples": basis["samples"], "percentiles": basis["percentiles"]},
@@ -385,3 +403,183 @@ def contrastive_layer(wr, manifest, cfg, out, object_id, orec, sel, photos, cams
         "difficult_views": [{"image_name": c.image_name, "unresolved_centres_in_view": k} for c, k in extra],
         "notes": notes}
     return sel2
+
+
+RELATION_RGB = {1: (0, 200, 0), -1: (220, 40, 40), 0: (150, 150, 150)}
+
+
+def select_candidates(records, cap):
+    """First-round candidate records to show: every accepted split, then the rejected ones ordered by decision
+    and object id, at most cap (deterministic)."""
+    first = [r for r in records if r.get("round", 1) == 1 and "decision" in r]
+    acc = sorted([r for r in first if r["decision"].startswith("accepted")], key=lambda r: r["object"])
+    rej = sorted([r for r in first if not r["decision"].startswith("accepted")],
+                 key=lambda r: (r["decision"], r["object"]))
+    return (acc + rej)[:max(0, int(cap))]
+
+
+def contact_layer(wr, cfg, out, orec, cpath, aff, fidx, cams, gaussians, pipe, means, final, log):
+    """Write the contrastive/contact/ sub-layer (module doc) -> manifest record. Reads contact.npz and the
+    candidate records of objects.json; renders through the frozen rasterizer; opens no reference mask."""
+    import torch
+    from fruit3dgspp.debug_field import _tile_grid
+    from fruit3dgspp.features import mcm_regions as MR
+    from fruit3dgspp.io import write_json
+    from fruit3dgspp.reasoning import interior_evidence as IE
+    from fruit3dgspp.reasoning.contrastive_instances import smallest_proposal_labels
+    from fruit3dgspp import visual_debug as VD
+    from fruit3dgspp import visualization as Vz
+    dbg = cfg["debug"]
+    N = len(means)
+    with np.load(cpath) as z:
+        ct = {k: z[k] for k in z.files}
+    if not np.array_equal(ct["gaussian_id"].astype(np.int64), fidx):
+        return {"status": "UNAVAILABLE (contact.npz rows are not the fruit Gaussians of the features)"}
+    coarse, anchor = ct["coarse_instance"].astype(np.int64), ct["anchor"].astype(np.int64)
+    cand = ct["candidate"].astype(bool)
+    info = (orec.get("segmentation") or {}).get("contact") or {}
+    if dbg["gaussian_ply"]:
+        wr.column("contact_coarse_id", "id", scatter(N, fidx, coarse, -1), "contrastive",
+                  "coarse (signed partition) instance before the contact refinement (-1 none)")
+        wr.column("contact_anchor_id", "id", scatter(N, fidx, anchor, -1), "contrastive",
+                  "interior anchor microcore (-1 none)")
+        wr.column("contact_candidate", "flag", scatter(N, fidx, cand, False), "contrastive",
+                  "member of a coarse object processed as a contact candidate")
+        wr.column("contact_purity", "scalar", scatter(N, fidx, ct["purity"].astype(np.float32), np.nan),
+                  "contrastive", "interior purity of the node over the views (NaN: not fruit)")
+        wr.column("contact_split_unresolved", "flag", scatter(N, fidx, ct["split_unresolved"].astype(bool), False),
+                  "contrastive", "left unresolved by an accepted split (reason contact_split_unresolved)")
+    rec = {"status": "DONE", "decisions": info.get("decisions"), "anchors": info.get("anchors"),
+           "objects_before": info.get("objects_before"), "objects_after": info.get("objects_after")}
+    # ---------------------------------------------------------------- edges inside candidates, two cost layers
+    if aff is not None and cand.any():
+        ei, ej = aff["i"].astype(np.int64), aff["j"].astype(np.int64)
+        m = np.nonzero(cand[ei] & cand[ej] & (coarse[ei] == coarse[ej]))[0]
+        hard = aff["hard"].astype(bool)
+        order = m[np.lexsort((m, ~hard[m]))][:EDGE_CAP]
+        nodes = np.unique(np.r_[ei[order], ej[order]])
+        loc = np.full(len(fidx), -1, np.int64)
+        loc[nodes] = np.arange(len(nodes))
+        fields = [(k, aff[k][order].astype(np.float32)) for k in ("base_cost", "signed_cost", "cosine", "R_mv")] + \
+            [("pseudo_label", aff["pseudo_label"][order].astype(np.int32)), ("hard", hard[order].astype(np.int32)),
+             ("type", aff["type"][order].astype(np.int32))]
+        for name, key in (("edges_base", "base_cost"), ("edges_effective", "signed_cost")):
+            col = np.where((aff[key][order] > 0)[:, None], [0, 200, 0], [220, 40, 40])
+            col[hard[order]] = [0, 220, 255]
+            wr.edge_ply("contrastive/contact/{}.ply".format(name), means[fidx[nodes]], loc[ei[order]],
+                        loc[ej[order]], col.astype(np.uint8), fields, [("gaussian_id", fidx[nodes].astype(np.int32))],
+                        layer="contrastive", quantity="edges inside contact candidates coloured by the sign of {} "
+                        "(green > 0, red < 0, cyan hard)".format(key))
+        rec["candidate_edges"] = {"written": int(len(order)), "total": int(len(m)), "cap": EDGE_CAP}
+    # ---------------------------------------------------------------- anchor relations
+    rels = info.get("relation_records") or []
+    nA = int(anchor.max()) + 1 if (anchor >= 0).any() else 0
+    if rels and nA:
+        cnt = np.bincount(anchor[anchor >= 0], minlength=nA).astype(np.float64)
+        cents = np.stack([np.bincount(anchor[anchor >= 0], weights=means[fidx][anchor >= 0, d], minlength=nA)
+                          for d in range(3)], 1) / np.maximum(cnt, 1)[:, None]
+        a = np.array([r["a"] for r in rels], np.int64)
+        b = np.array([r["b"] for r in rels], np.int64)
+        col = np.array([RELATION_RGB[int(r["label"])] for r in rels], np.uint8)
+        col[np.array([bool(r["hard"]) for r in rels])] = [0, 220, 255]
+        ef = [("label", np.array([r["label"] for r in rels], np.int32)),
+              ("hard", np.array([int(r["hard"]) for r in rels], np.int32)),
+              ("prototype_cosine", np.array([r["prototype_cosine"] for r in rels], np.float32)),
+              ("object", np.array([r.get("object", -1) for r in rels], np.int32))]
+        for k in ("same_bins", "different_bins", "nested_bins"):
+            if k in rels[0]:
+                ef.append((k, np.array([r[k] for r in rels], np.int32)))
+        wr.edge_ply("contrastive/contact/anchor_relations.ply", cents, a, b, col, ef,
+                    [("anchor_id", np.arange(nA, dtype=np.int32)), ("members", cnt.astype(np.int32))],
+                    layer="contrastive", quantity="anchor relations: green SAME, red DIFFERENT, grey UNKNOWN, cyan "
+                    "hard (lines between anchor centroids)")
+        rec["relations_written"] = len(rels)
+    # ---------------------------------------------------------------- candidate crops
+    records = info.get("candidates") or []
+    chosen = select_candidates(records, dbg.get("contact_candidates", 8))
+    named = [c for c in cams if c.image_name in set(dbg.get("contact_views") or [])]
+    cand_N = scatter(N, fidx, np.where(cand, coarse, -1), -1)
+    rec["named_views"] = {}           # what each named view rendered, so a view without candidates is visible
+    for cam in named:                 # + the candidates with the largest RENDERED area in a named view (occlusion)
+        lm = Vz.render_label_map(cam, gaussians, pipe, cand_N, min_weight=0.5)
+        ids, k = np.unique(lm[lm >= 0], return_counts=True)
+        top = ids[np.argsort(-k, kind="stable")][:3].tolist()
+        rec["named_views"][cam.image_name] = {"candidates_visible": int(len(ids)), "largest": top,
+                                              "pixels": [int(x) for x in np.sort(k)[::-1][:3]]}
+        for o in top:
+            r = next((x for x in records if x.get("round", 1) == 1 and x["object"] == o and "decision" in x), None)
+            done = next((i for i, x in enumerate(chosen) if x["object"] == o), None)
+            if done is not None:      # already shown: add the named view to its crops instead of skipping it
+                if not chosen[done].get("named_view"):
+                    chosen[done] = dict(chosen[done], named_view=cam.image_name)
+            elif r is not None:
+                chosen.append(dict(r, named_view=cam.image_name))
+    missing = sorted(set(dbg.get("contact_views") or []) - {c.image_name for c in cams})
+    if missing:
+        rec["named_views_missing"] = missing
+        log("[debug-field] contact layer: debug.contact_views not among the cameras: {}".format(missing))
+    rid = (orec.get("segmentation") or {}).get("region_id")
+    rdir, man = MR.load_regions(out, rid) if rid else (None, None)
+    ev = dict(cfg["contrastive_mv"], **cfg["contact_refine"])
+    fin_N, coarse_N = final, scatter(N, fidx, coarse, -1)
+    anchor_N = scatter(N, fidx, anchor, -1)
+    rows = []
+    for r in chosen:
+        o = int(r["object"])
+        pts = means[fidx[coarse == o]]
+        vids = [v["view"] for v in r.get("verification_views", [])][:3]
+        if r.get("named_view"):
+            vids = [next(i for i, c in enumerate(cams) if c.image_name == r["named_view"])] + vids[:2]
+        if len(vids) < 3:                         # fill with the nearest views that see the object centre
+            P = np.stack([c.full_proj_transform.detach().cpu().numpy() for c in cams])
+            X = np.einsum("k,vkl->vl", np.r_[pts.mean(0), 1.0], P)
+            depth = X[:, 3]
+            inside = (depth > 1e-6) & (np.abs(X[:, :2] / np.where(depth > 1e-6, depth, 1.0)[:, None]) <= 1).all(1)
+            near = [int(i) for i in np.argsort(np.where(inside, depth, np.inf), kind="stable") if inside[i]]
+            vids += [i for i in near if i not in vids][:3 - len(vids)]
+        row = {k: r.get(k) for k in ("object", "decision", "child_sizes", "summary", "pair", "named_view",
+                                     "members")}
+        row["views"] = []
+        for t in vids:
+            cam = cams[t]
+            with torch.no_grad():
+                rgb = (cam.original_image.detach().clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
+            H, W = rgb.shape[:2]
+            # crop around the object's RENDERED pixels (occluded members do not widen it); none -> not visible
+            vis = Vz.render_label_map(cam, gaussians, pipe, np.where(coarse_N == o, 0, -1), min_weight=0.5) == 0
+            if not vis.any():
+                row.setdefault("not_visible", []).append(cam.image_name)
+                continue
+            ys, xs = np.nonzero(vis)
+            py, px = max(8, int(0.3 * (ys.max() - ys.min()))), max(8, int(0.3 * (xs.max() - xs.min())))
+            y0, y1 = max(0, ys.min() - py), min(H, ys.max() + py + 1)
+            x0, x1 = max(0, xs.min() - px), min(W, xs.max() + px + 1)
+            tiles = [Vz.caption(rgb[y0:y1, x0:x1], "RGB {}".format(cam.image_name))]
+            if rdir is not None:
+                masks0, _, (H0, W0), _ = MR.read_view_proposals(rdir, man, cam.image_name)
+                masks, _ = MR.map_masks_nearest(masks0, H0, W0, H, W)
+                lab = smallest_proposal_labels(masks, H, W)
+                Wt, _, _ = IE.interior_weights(lab, np.unique(lab[lab >= 0]), ev)
+                tiles.append(Vz.caption(Vz.colorize_labels(lab, rgb)[y0:y1, x0:x1], "SAM labels (smallest)"))
+                tiles.append(Vz.caption(VD.scalar_rgb(Wt.reshape(-1), 0.0, 1.0).reshape(H, W, 3)[y0:y1, x0:x1],
+                                        "interior weight 0..1 (all proposals)"))
+            for lbl, arr in (("coarse object {}".format(o), np.where(coarse_N == o, coarse_N, -1)),
+                             ("anchors", np.where(coarse_N == o, anchor_N, -1)),
+                             ("final ids", np.where(coarse_N == o, fin_N, -1))):
+                tiles.append(Vz.caption(Vz.render_label_colors(cam, gaussians, pipe, arr, rgb)[y0:y1, x0:x1], lbl))
+            stem = cam.image_name.rsplit(".", 1)[0]
+            role = "verification" if t in [v["view"] for v in r.get("verification_views", [])] else "context"
+            wr.png("contrastive/contact/cand_{}/{}.png".format(o, stem), _tile_grid(tiles, 3), layer="contrastive",
+                   view=cam.image_name, role="contact candidate {} ({})".format(o, role))
+            row["views"].append({"image_name": cam.image_name, "role": role,
+                                 "crop_yx": [int(y0), int(y1), int(x0), int(x1)]})
+        rows.append(row)
+    write_json(wr.path("contrastive/contact/candidates.json"),
+               {"rule": "accepted splits, then rejected by decision and object id (cap debug.contact_candidates), "
+                        "plus the 3 candidates with the largest rendered area in each debug.contact_views view; crops "
+                        "around the rendered pixels of the coarse object",
+                "candidates": rows})
+    wr.files.append({"path": "contrastive/contact/candidates.json", "kind": "json", "layer": "contrastive"})
+    rec["candidates_shown"] = len(rows)
+    log("[debug-field] contact layer: {} candidates shown".format(len(rows)))
+    return rec

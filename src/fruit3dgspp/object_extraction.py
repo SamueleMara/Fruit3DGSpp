@@ -1284,6 +1284,12 @@ def _contrastive_mv_payload(out, cfg):
     pay.update(contrastive_mv=identity_section(cfg, "contrastive_mv"), versions={
         "mv": CMV.MV_VERSION, "evidence": EVIDENCE_VERSION, "affinity": AFFINITY_VERSION,
         "partition": PARTITION_VERSION, "pairs": CMV.PAIRS_VERSION, "embedding": CMV.EMBEDDING_VERSION})
+    cr = cfg["contact_refine"]
+    if cr["evidence_mode"] != "legacy" or cr["enabled"]:   # opt-in: absent from the id of every other run
+        from fruit3dgspp.reasoning.contact_refinement import CONTACT_VERSION
+        from fruit3dgspp.reasoning.interior_evidence import INTERIOR_VERSION
+        pay["contact_refine"] = identity_section(cfg, "contact_refine")
+        pay["versions"].update(contact=CONTACT_VERSION, interior=INTERIOR_VERSION)
     return pay
 
 

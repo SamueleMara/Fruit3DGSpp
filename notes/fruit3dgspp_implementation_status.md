@@ -1300,3 +1300,23 @@ previous pick (tree01 0.323, multifruit2 0.763, lemons 0.909). Dev diagnostic wi
 reference masks: 84 % of tree01 merge edges carry no reliable pair evidence and the embedding barely separates
 touching apples (merge-edge cosine median 0.39), so the bottleneck is evidence / features at contacts, not the
 partition. B5 (multi-view embedding on tree01) not run.
+
+## 2026-12-29 (later): contact-aware instance refinement (opt-in, uncommitted)
+
+Spec `Fruit3DGSpp_CODEX_Contact_Aware_Instance_Refinement.md`; full report with every id, table and command:
+`notes/fruit3dgspp_contact_refinement_report.md`. Scores are agreement with Grounded-SAM masks (not ground truth).
+
+- New, all opt-in (defaults keep every artifact id): conservative / interior pair evidence
+  (`contact_refine.evidence_mode`), interior anchors and a verified local contact split (`contact_refine.enabled`),
+  an independent embedding stage `run_fruit3dgspp.py train-instance-field` (optional runner step `instance_field`),
+  anchor pairs and boundary-aware 2D negatives in embedding training, hard-constrained fallback components, a
+  full-graph hard audit on every route, a contact debug sub-layer in `debug-field`, `tools/contact_diagnosis.py`
+  and `tools/edge_reference_labels.py` (evaluation only).
+- M0 (tree01): 84 % of the edges joining two touching apples carry no reliable evidence, but 80 % have a view where
+  both sides are interior anchors of distinct SAM proposals.
+- tree01 dev F1 / IoU / merges: R0 0.327 / 0.512 / 170; R4 (interior evidence + split) 0.355 / 0.509 / 119;
+  R6 (R4 + B5 embedding) 0.358 / 0.495 / 111. R6 is the only arm meeting the predeclared tree01 targets and the
+  multifruit2 / lemons guards; R7 (anchor-pair embedding) fails the multifruit2 F1 guard (-0.050).
+- Frozen test views (regression only): tree01 R0 0.322 -> R6 0.345 F1 (IoU 0.510 -> 0.495, merges 174 -> 123);
+  multifruit2 F1 -0.017, IoU +0.063; lemons unchanged (refinement skipped, calibration FALLBACK).
+- The gain is modest and near the differences between arms; runner default unchanged (B0).

@@ -56,6 +56,8 @@ CHOICES = {
     ("object_segmentation", "backend"): ("legacy_cc", "boundary_cc", "graph_cut", "joint", "mcm", "mcm_grow",
                                          "contrastive", "contrastive_mv"),
     ("contrastive_mv", "partition_mode"): ("radius_cc", "adaptive_cc", "signed"),
+    ("contact_refine", "evidence_mode"): ("legacy", "conservative", "interior"),
+    ("contact_refine", "cost_mode"): ("C0", "C1"),
     ("contrastive_mv", "cost_prior"): ("balanced", "em_prior_shift"),
     ("contrastive_mv", "fallback_partition"): ("adaptive_cc", "signed"),
     ("contrastive_mv", "negative_parent_scope"): ("fruit_supported", "fruit_level"),
@@ -657,6 +659,59 @@ DEFAULTS = {
         "embedding_min_support": 5.0, # sum_v z_iv below this: cosine unknown (node attached after the partition)
         "allow_unknown_expansion": False,   # E6: not implemented (only false is accepted)
     },
+    # Contact-aware refinement of backend contrastive_mv (reasoning.interior_evidence, reasoning.contact_refinement;
+    # spec Fruit3DGSpp_CODEX_Contact_Aware_Instance_Refinement.md). Opt-in: with evidence_mode legacy and enabled
+    # false the backend is unchanged and this section is not part of any artifact id. Initial design settings
+    # fixed before any evaluation (spec values where it gives them), not established optima.
+    "contact_refine": {
+        "evidence_mode": "legacy",       # pair evidence: legacy | conservative (4.1 SAME gate) | interior (4.1 + 4.2)
+        "positive_gate_p1": 0.75,        # 4.1: conditional dominant share of both nodes of a SAME vote
+        "positive_gate_margin": 0.35,    # 4.1: conditional p1 - p2 of both nodes of a SAME vote
+        "interior_rho_scale": 0.1,       # 4.2: rho_r = clip(scale sqrt(area_r / pi), rho_min, rho_max) pixels
+        "interior_rho_min": 1.0,
+        "interior_rho_max": 3.0,
+        "interior_min_mass": 0.5,        # interior anchor: z kI in pixel-equivalent weight
+        "interior_min_fraction": 0.35,   # interior anchor: kI
+        "interior_min_p1": 0.85,         # interior anchor: conditional p1 of the interior response
+        "interior_min_certainty": 0.5,   # interior anchor: conditional p1 - p2
+        "enabled": False,                # M4: anchor-seeded local splits of the coarse partition, verified on the
+                                         # validation camera block
+        "anchor_min_node_views": 2,      # interior-anchor discovery views of a microcore node
+        "anchor_edge_min_bins": 2,       # direction bins of SAME interior votes of a microcore edge
+        "anchor_min_gaussians": 8,
+        "anchor_min_cosine": 0.7,        # prototype merge cosine and mean member-to-prototype cosine
+        "anchor_min_view_mass": 2.0,     # sum z of the anchor members in a view (co-visibility)
+        "anchor_min_interior": 0.25,     # aggregate interior fraction kI of the anchor in a view
+        "anchor_min_p1": 0.8,            # aggregate conditional dominance of the anchor in a view
+        "relation_min_bins": 3,          # direction bins of a SAME / DIFFERENT anchor relation
+        "relation_max_same_share": 0.2,  # contradictory bins allowed per supporting bin
+        "relation_parent_drop_bins": 6,  # distinct + nested bins that drop the shared-parent veto ...
+        "relation_parent_drop_max_cosine": 0.5,  # ... only for feature-distinguishable anchors
+        "relation_hard_min_bins": 6,     # hard anchor relation: DIFFERENT bins, no SAME / NESTED bin
+        "lifted_partners": 8,            # sampled lifted partners per anchor member
+        "anchor_negative_affinity": 0.1, # affinity of a lifted pair between members of DIFFERENT anchors
+        "anchor_positive_affinity": 0.9, # affinity of a lifted pair between members of SAME anchors
+        "max_candidates": 5000,          # compute budget: coarse objects processed (not an expected fruit count)
+        "max_pairs_per_object": 45,      # anchor pairs evaluated per object
+        "cost_mode": "C0",               # C0 balanced base costs | C1 selective SAME-support shift (spec 7.1)
+        "selective_shift_max": 2.0,      # C1: delta = clip(EM log-odds of the base affinity, 0, this)
+        "split_reassign_sweeps": 3,
+        "split_min_gaussians": 20,       # both children (spec: the minimum object size)
+        "split_objective_tolerance": 0.05,  # normalised base cut cost of an accepted split
+        "max_rounds": 4,                 # repeated splits per object
+        "require_anchor_relation": True, # negative control (dev / synthetic only): false = two largest anchors
+        "require_validation": True,      # negative control (dev / synthetic only): false = no held-out check
+        "verify_max_views": 12,          # validation views rendered per candidate
+        "verify_min_region_overlap": 0.3,   # interior-weighted mean coarse-object render over an eligible region
+        "verify_min_child_share": 0.1,   # matched mass of each child (share of the denominator)
+        "verify_min_gain": 0.05,         # mean bin gain X_H2 - X_H1
+        "verify_min_bins": 2,            # qualified and supporting validation bins
+        "verify_max_coverage_loss": 0.02,
+        "verify_max_same_bins": 1,       # validation SAME bins of the anchor pair
+        # embedding stage train-instance-field / contrastive_mv.train_3d (6.3, 6.4); both false = B5 / E5 exactly
+        "embedding_anchor_pairs": False,  # R7: verified anchor pairs (discovery block) get half of each pair draw
+        "embedding_boundary_2d": False,   # R8: 2D InfoNCE pixel reliability + omitted fragment negatives
+    },
     # Visual debugger (command debug-field, fruit3dgspp.debug_field). Never part of an artifact id.
     "debug": {
         "view_count": 3,              # evenly spaced feature views (sorted names); `--debug-views all` / names
@@ -674,6 +729,8 @@ DEFAULTS = {
         "instance_renders": True,
         "contrastive_pairs": 3,       # contrastive layer: touching final-instance pairs (most local edges) shown
         "instance_problem_views": 2,  # contrastive layer: + views with the most unresolved fruit centres in view
+        "contact_candidates": 8,      # contact sub-layer: accepted, then rejected candidates shown (crops)
+        "contact_views": [],          # contact sub-layer: image names whose candidates are always shown
         "gaussian_ply": True,         # gaussians_debug.ply: checkpoint 3DGS records + one column per debug layer
         "native_gaussian_subsets": False,  # also fruit / leaf / wood / foreground 3DGS subsets (storage)
         "palette": {"target_fruit": [255, 200, 0], "leaf": [0, 180, 70], "wood": [145, 85, 40],
@@ -970,6 +1027,7 @@ def validate(cfg):
     _validate_region_growth(cfg["region_growth"])
     _validate_contrastive(cfg["contrastive_instances"])
     _validate_contrastive_mv(cfg["contrastive_mv"])
+    _validate_contact_refine(cfg["contact_refine"], cfg["contrastive_mv"])
     if cfg["features"]["compression"] == "pca" and cfg["features"]["compression_dim"] < 1:
         raise ValueError("features.compression_dim must be >= 1 for PCA")
     return cfg
@@ -1064,6 +1122,7 @@ INTRODUCED_DEFAULTS = {
                       "reconcile_min_edges": 3, "reconcile_min_affinity": 0.6, "reconcile_max_hard_fraction": 0.2,
                       "reconcile_require_shape": True, "grow_supported_unknown": False, "unknown_min_views": 2,
                       "unknown_target_margin": 0.05, "unknown_max_hops": 1},
+    "contact_refine": {"embedding_anchor_pairs": False, "embedding_boundary_2d": False},
 }
 
 
@@ -1138,6 +1197,38 @@ def _validate_contrastive_mv(mv):
         bad.append("train_3d trains its own embedding: embedding_source must be empty")
     if bad:
         raise ValueError("contrastive_mv settings out of range: {}".format(", ".join(sorted(set(bad)))))
+
+
+def _validate_contact_refine(cr, mv):
+    """Ranges and interactions of the contact_refine section."""
+    ints = {"anchor_min_node_views": 1, "anchor_edge_min_bins": 1, "anchor_min_gaussians": 2,
+            "relation_min_bins": 1, "relation_parent_drop_bins": 1, "relation_hard_min_bins": 1,
+            "lifted_partners": 0, "max_candidates": 0, "max_pairs_per_object": 1, "split_reassign_sweeps": 0,
+            "split_min_gaussians": 1, "max_rounds": 1, "verify_max_views": 1, "verify_min_bins": 1,
+            "verify_max_same_bins": 0}
+    bad = [k for k, lo in ints.items() if not (_is_int(cr[k]) and cr[k] >= lo)]
+    fr = ("positive_gate_p1", "positive_gate_margin", "interior_min_fraction", "interior_min_p1",
+          "interior_min_certainty", "anchor_min_interior", "anchor_min_p1", "relation_max_same_share",
+          "verify_min_region_overlap", "verify_min_child_share", "verify_max_coverage_loss")
+    bad += [k for k in fr if not 0.0 <= cr[k] <= 1.0]
+    bad += [k for k in ("anchor_negative_affinity", "anchor_positive_affinity") if not 0.0 < cr[k] < 1.0]
+    bad += [k for k in ("interior_rho_scale", "interior_rho_min") if not cr[k] > 0]
+    bad += [k for k in ("interior_min_mass", "anchor_min_view_mass", "selective_shift_max",
+                        "split_objective_tolerance") if not cr[k] >= 0]
+    if not cr["interior_rho_max"] >= cr["interior_rho_min"]:
+        bad.append("interior_rho_max >= interior_rho_min")
+    if not -1.0 <= cr["anchor_min_cosine"] <= 1.0 or not -1.0 <= cr["relation_parent_drop_max_cosine"] <= 1.0:
+        bad.append("cosine thresholds in [-1, 1]")
+    if not -1.0 <= cr["verify_min_gain"] <= 1.0:
+        bad.append("verify_min_gain")
+    bad += [k for k in ("enabled", "require_anchor_relation", "require_validation", "embedding_anchor_pairs",
+                        "embedding_boundary_2d") if not isinstance(cr[k], bool)]
+    if cr["embedding_anchor_pairs"] and not mv["embedding_source"]:
+        bad.append("embedding_anchor_pairs needs contrastive_mv.embedding_source (the embedding of the microcores)")
+    if cr["enabled"] and mv["partition_mode"] != "signed":
+        bad.append("enabled needs contrastive_mv.partition_mode signed (it refines the signed partition)")
+    if bad:
+        raise ValueError("contact_refine settings out of range: {}".format(", ".join(sorted(set(bad)))))
 
 
 def _validate_contrastive(ci):

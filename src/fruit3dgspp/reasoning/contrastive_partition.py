@@ -51,10 +51,12 @@ import heapq
 
 import numpy as np
 
-PARTITION_VERSION = "2"  # 2: per-edge shift / DIFFERENT flags, full-graph attachment checks
+PARTITION_VERSION = "3"  # 2: per-edge shift / DIFFERENT flags, full-graph attachment checks; 3: hard-constrained
+#                          fallback components (constrained_components)
 REASONS = {0: "accepted", 1: "instance_below_min_object_gaussians", 2: "not_reached_by_any_core",
            3: "growth_low_affinity_or_support", 4: "growth_ambiguous_margin", 5: "growth_hard_cannot_link",
-           6: "hard_contradiction_retracted", 7: "no_core_in_scene", 8: "embedding_unsupported_not_attached"}
+           6: "hard_contradiction_retracted", 7: "no_core_in_scene", 8: "embedding_unsupported_not_attached",
+           9: "contact_split_unresolved"}
 ORIGIN = {0: "none", 1: "core", 2: "grown", 3: "reassigned_by_refinement", 4: "attached_embedding_unsupported"}
 
 
@@ -548,6 +550,66 @@ def threshold_components(n, ei, ej, keep, min_size):
     ei, ej = np.asarray(ei, np.int64)[keep], np.asarray(ej, np.int64)[keep]
     _, lab = connected_components(coo_matrix((np.ones(len(ei)), (ei, ej)), shape=(n, n)), directed=False)
     return finalize(lab, min_size)[0]
+
+
+def constrained_components(n, ei, ej, keep, hard_i, hard_j, priority, min_size):
+    """Connected components of the kept edges under hard cannot-links (spec contact refinement 8.1).
+
+    Without any hard link this is exactly threshold_components (same labels, same ids). Otherwise a union-find
+    visits the kept edges in descending `priority` (ties: ids) and refuses every union that would place two
+    hard-linked nodes in one group, so no hard cannot-link can end inside a component.
+    Args: n nodes; ei, ej [E] edges; keep [E] bool; hard_i, hard_j [H] hard cannot-link endpoints; priority [E]
+    float (e.g. cosine); min_size: smaller components stay unresolved.
+    Returns (instance [n] int64 ids by size desc, -1 below min_size; info dict with refused unions).
+    """
+    hard_i, hard_j = np.asarray(hard_i, np.int64), np.asarray(hard_j, np.int64)
+    if not hard_i.size:
+        return threshold_components(n, ei, ej, keep, min_size), {"hard_links": 0, "refused_unions": 0}
+    ei, ej = np.asarray(ei, np.int64), np.asarray(ej, np.int64)
+    parent = np.arange(n)
+    size = np.ones(n, np.int64)
+    cannot = [set() for _ in range(n)]
+    for a, b in zip(hard_i.tolist(), hard_j.tolist()):
+        cannot[a].add(b)
+        cannot[b].add(a)
+
+    def find(x):
+        """Root of x with path halving."""
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    e = np.nonzero(np.asarray(keep, bool))[0]
+    e = e[np.lexsort((ej[e], ei[e], -np.asarray(priority, np.float64)[e]))]
+    refused = 0
+    for k in e:
+        ra, rb = find(int(ei[k])), find(int(ej[k]))
+        if ra == rb:
+            continue
+        if rb in cannot[ra]:
+            refused += 1
+            continue
+        if size[ra] < size[rb] or (size[ra] == size[rb] and ra > rb):
+            ra, rb = rb, ra
+        for x in cannot[rb]:              # cannot-sets live on roots: re-point rb's partners to ra
+            cannot[x].discard(rb)
+            cannot[x].add(ra)
+        cannot[ra] |= cannot[rb]
+        cannot[ra].discard(ra)
+        cannot[rb] = set()
+        size[ra] += size[rb]
+        parent[rb] = ra
+    roots = np.array([find(x) for x in range(n)], np.int64) if n else np.zeros(0, np.int64)
+    inst, _ = finalize(roots, min_size)
+    return inst, {"hard_links": int(hard_i.size), "refused_unions": refused}
+
+
+def hard_violations(ei, ej, hard, labels):
+    """Number of hard cannot-links (ei, ej, hard [E] bool) whose endpoints share an instance (labels >= 0)."""
+    lab = np.asarray(labels)
+    ei, ej = np.asarray(ei, np.int64), np.asarray(ej, np.int64)
+    h = np.asarray(hard, bool)
+    return int((h & (lab[ei] >= 0) & (lab[ei] == lab[ej])).sum())
 
 
 def signed_partition(g, E, model, mv, log=print, unsupported=None, full=None):

@@ -99,3 +99,54 @@ def pool(per_view):
                             "merges": sum(r["merges"] or 0 for r in recs),
                             "splits": sum(r["splits"] or 0 for r in recs)}
     return out
+
+
+def node_reference_instances(cam, gaussians, pipe, roi_idx, ref_inst, min_mass=0.5, min_share=0.8, chunk=24):
+    """Reference instance of every ROI Gaussian in one view (evaluation only) -> [n] int64 (-1 none).
+
+    With beta_i(p) the exact compositing weight (features.lifting.transpose_render, every contributor), a
+    Gaussian takes reference instance k when its total weight is >= min_mass pixel-equivalents, >= min_share of
+    it lies inside reference instances and >= min_share inside k. ref_inst: [H, W] int64 (-1 none)."""
+    import torch
+    from fruit3dgspp.features.lifting import transpose_render
+    H, W = ref_inst.shape
+    roi = torch.as_tensor(np.asarray(roi_idx, np.int64), device="cuda")
+    K = int(ref_inst.max()) + 1
+    n = len(roi_idx)
+    if K <= 0:
+        return np.full(n, -1, np.int64)
+    tot = transpose_render(cam, gaussians, pipe, torch.ones(1, H, W, device="cuda"))[roi, 0].cpu().numpy()
+    ri = torch.from_numpy(ref_inst).cuda()
+    best, arg, inside = np.zeros(n), np.full(n, -1, np.int64), np.zeros(n)
+    for c0 in range(0, K, chunk):
+        ks = torch.arange(c0, min(K, c0 + chunk), device="cuda")
+        w = transpose_render(cam, gaussians, pipe, (ri[None] == ks[:, None, None]).float())[roi].cpu().numpy()
+        inside += w.sum(1)
+        m = w.max(1) > best
+        arg[m] = w.argmax(1)[m] + c0
+        best[m] = w.max(1)[m]
+    ok = (tot >= min_mass) & (inside >= min_share * tot) & (best >= min_share * tot)
+    return np.where(ok, arg, -1)
+
+
+def reference_edge_counts(node_labels, ei, ej):
+    """Per-edge counts over views of (both endpoints in one reference instance, in two distinct ones) from a list
+    of node_reference_instances results -> (n_same [E] int32, n_diff [E] int32)."""
+    ns, nd = np.zeros(len(ei), np.int32), np.zeros(len(ei), np.int32)
+    for lab in node_labels:
+        both = (lab[ei] >= 0) & (lab[ej] >= 0)
+        ns += both & (lab[ei] == lab[ej])
+        nd += both & (lab[ei] != lab[ej])
+    return ns, nd
+
+
+def reference_edge_labels(n_same, n_diff, min_views=2, min_share=0.8):
+    """Proxy edge labels (evaluation only): +1 reference-SAME, -1 reference-DIFFERENT, 0 undecided. An edge is
+    reference-DIFFERENT when its endpoints fall in distinct reference instances in >= min_views views and in
+    >= min_share of the views where both are assigned (SAME symmetrically). Proxy labels of an UNVERIFIED reference
+    unless the masks are a verified annotation."""
+    n_same, n_diff = np.asarray(n_same), np.asarray(n_diff)
+    tot = n_same + n_diff
+    d = (n_diff >= min_views) & (n_diff >= min_share * tot)
+    s = (n_same >= min_views) & (n_same >= min_share * tot)
+    return np.where(d, -1, np.where(s, 1, 0)).astype(np.int8)

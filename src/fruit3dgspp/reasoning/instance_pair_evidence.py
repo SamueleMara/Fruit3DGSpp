@@ -408,9 +408,21 @@ def shared_parent_keys(view, msup):
     return np.unique(np.concatenate(keys)) if keys else np.zeros(0, np.int64)
 
 
-def view_pair_evidence(view, ei, ej, zmax, ev, n):
+def view_pair_evidence(view, ei, ej, zmax, ev, n, interior=None):
     """Evidence of one view on edges (ei, ej) (ROI indices) -> dict sel (edges with evidence), s, d, w, plus counts
-    observed_both [E] bool, discounted_parent [E] bool (negative removed by the shared-parent rule)."""
+    observed_both [E] bool, discounted_parent [E] bool (negative removed by the shared-parent rule), ambiguous
+    [E] bool (both observed, no vote of either sign).
+
+    ev["evidence_mode"] (contact refinement spec 4.1 / 4.2; "legacy" when absent):
+      legacy        s_v = sum_r reliable q_ir q_jr (module docstring);
+      conservative  s_v = q_i,a q_j,a only when both nodes share the dominant reliable region a and pass the
+                    conservative gate (interior_evidence.positive_gate: conditional p1 / p1 - p2) at both ends,
+                    so two 50 / 50 mixtures give no SAME vote; d_v unchanged;
+      interior      conservative, plus votes of interior anchors (interior_evidence.interior_anchor_flags; needs
+                    `interior`, the view's interior signature dict): two anchors of one region raise s_v to at
+                    least qI_i,a qI_j,a, of two distinct reliable regions without a discounting shared parent
+                    raise d_v to at least qI_i,a qI_j,b. Uncertain mass never becomes a vote of the other sign.
+    """
     z = np.zeros(n)
     z[view["z_idx"]] = view["z"]
     omega = np.where(zmax > 0, z / np.where(zmax > 0, zmax, 1.0), 0.0)
@@ -421,15 +433,25 @@ def view_pair_evidence(view, ei, ej, zmax, ev, n):
     both = obs[ei] & obs[ej]
     E = len(ei)
     disc = np.zeros(E, bool)
+    mode = ev.get("evidence_mode", "legacy")
     if not both.any():
         return {"sel": np.zeros(0, np.int64), "s": np.zeros(0), "d": np.zeros(0), "w": np.zeros(0),
-                "observed_both": both, "discounted_parent": disc}
+                "observed_both": both, "discounted_parent": disc, "ambiguous": np.zeros(E, bool)}
     rel, msup, composite = region_reliability(view, ev)
     from scipy.sparse import diags
-    Qr = Q @ diags(rel.astype(np.float64))
     b = np.nonzero(both)[0]
     a_i, a_j = ei[b], ej[b]
-    s = np.asarray(Qr[a_i].multiply(Qr[a_j]).sum(axis=1)).ravel()
+    if mode == "legacy":
+        Qr = Q @ diags(rel.astype(np.float64))
+        s = np.asarray(Qr[a_i].multiply(Qr[a_j]).sum(axis=1)).ravel()
+    elif mode in ("conservative", "interior"):
+        from fruit3dgspp.reasoning import interior_evidence as IE
+        dom = IE.conditional_dominance(Q)
+        gate = IE.positive_gate(dom, rel, ev)
+        same_ok = gate[a_i] & gate[a_j] & (dom["r1"][a_i] == dom["r1"][a_j])
+        s = np.where(same_ok, dom["q1"][a_i] * dom["q1"][a_j], 0.0)
+    else:
+        raise ValueError("evidence_mode must be legacy, conservative or interior, got {!r}".format(mode))
     # dominant region of each node (original q mass, never renormalised)
     Qc = Q.tocsr()
     dom_r = np.full(n, -1, np.int64)
@@ -451,9 +473,31 @@ def view_pair_evidence(view, ei, ej, zmax, ev, n):
         disc[b[neg_ok & shared]] = True
         neg_ok &= ~shared
     d = np.where(neg_ok, dom_q[a_i] * dom_q[a_j], 0.0)
+    if mode == "interior":
+        if interior is None:
+            raise ValueError("evidence_mode interior needs the interior signatures of the view")
+        from fruit3dgspp.reasoning import interior_evidence as IE
+        dI = IE.conditional_dominance(IE.interior_csr(interior, n, view["n_regions"]))
+        anc = IE.interior_anchor_flags(z, omega, dI, ev) & obs
+        ab = anc[a_i] & anc[a_j]
+        ri_, rj_ = dI["r1"][a_i], dI["r1"][a_j]
+        same_i = ab & (ri_ == rj_)
+        s = np.where(same_i, np.maximum(s, dI["q1"][a_i] * dI["q1"][a_j]), s)
+        diff_i = ab & (ri_ != rj_)
+        if ev["negative_parent_rule"] and diff_i.any():
+            R = np.int64(view["n_regions"])
+            keys = np.minimum(ri_, rj_) * R + np.maximum(ri_, rj_)
+            disc_mask = msup & ~composite if ev["negative_parent_scope"] == "fruit_level" else msup
+            shared_i = np.isin(keys, shared_parent_keys(view, disc_mask))
+            disc[b[diff_i & shared_i]] = True
+            diff_i &= ~shared_i
+        d = np.where(diff_i, np.maximum(d, dI["q1"][a_i] * dI["q1"][a_j]), d)
     w = np.minimum(np.minimum(omega[a_i], omega[a_j]), 1.0)
     inf = (s > 0) | (d > 0)
-    return {"sel": b[inf], "s": s[inf], "d": d[inf], "w": w[inf], "observed_both": both, "discounted_parent": disc}
+    amb = np.zeros(E, bool)
+    amb[b[~inf]] = True
+    return {"sel": b[inf], "s": s[inf], "d": d[inf], "w": w[inf], "observed_both": both, "discounted_parent": disc,
+            "ambiguous": amb}
 
 
 def _reduce(keys, w, ws, wd, cnt):
@@ -481,11 +525,13 @@ def _combine(parts):
             np.add.reduceat(cols[2], start), np.add.reduceat(cols[3], start), np.maximum.reduceat(cols[4], start))
 
 
-def edge_evidence(views, ei, ej, points, ev, n, log=print, chunk_views=16):
+def edge_evidence(views, ei, ej, points, ev, n, log=print, chunk_views=16, interiors=None):
     """Aggregate pair evidence of edges (ei, ej) over all views (section 5.3) for the scopes all / A / B.
 
+    interiors: per-view interior signatures (evidence_mode interior), else None.
     Returns dict with, per scope s in ("all", "A", "B"): S_pos_s, S_neg_s, pos_bins_s, neg_bins_s, views_s,
-    max_pos_bin_s; plus observed_views (both observed), discounted_parent_views, informative_views, block [V].
+    max_pos_bin_s; plus observed_views (both observed), discounted_parent_views, ambiguous_views (both observed,
+    no vote), informative_views, block [V].
     """
     E, V = len(ei), len(views)
     zmax = np.zeros(n)
@@ -497,12 +543,14 @@ def edge_evidence(views, ei, ej, points, ev, n, log=print, chunk_views=16):
     stride = np.int64(nbins * 2)
     obs_cnt = np.zeros(E, np.int64)
     disc_cnt = np.zeros(E, np.int64)
+    amb_cnt = np.zeros(E, np.int64)
     parts, pend = [], []
     t0 = time.time()
     for vi, v in enumerate(views):
-        r = view_pair_evidence(v, ei, ej, zmax, ev, n)
+        r = view_pair_evidence(v, ei, ej, zmax, ev, n, None if interiors is None else interiors[vi])
         obs_cnt += r["observed_both"]
         disc_cnt += r["discounted_parent"]
+        amb_cnt += r["ambiguous"]
         if len(r["sel"]):
             sel = r["sel"]
             bins, _ = direction_bins(mid[sel] - v["center"][None], ev["view_bin_degrees"])
@@ -518,8 +566,8 @@ def edge_evidence(views, ei, ej, points, ev, n, log=print, chunk_views=16):
     edge = k // stride
     rest = k % stride
     binid, blk = rest // 2, rest % 2
-    out = {"observed_views": obs_cnt, "discounted_parent_views": disc_cnt, "block": block, "n_bins": nbins,
-           "seconds": round(time.time() - t0, 1)}
+    out = {"observed_views": obs_cnt, "discounted_parent_views": disc_cnt, "ambiguous_views": amb_cnt,
+           "block": block, "n_bins": nbins, "seconds": round(time.time() - t0, 1)}
 
     def scope(mask, name):
         """Per-edge S+/S-/bin counts over the (edge, bin) groups of the selected blocks."""

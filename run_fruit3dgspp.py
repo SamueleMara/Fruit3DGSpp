@@ -48,6 +48,11 @@ Stages and the environment each runs in (see notes/fruit3dgspp_implementation_st
                              (pseudo labels, annotation-free) and lifted onto the Gaussians -> <out>/semantics/
                              sem_regionfruit_<...>; use it as --semantic-id of object-extract (fruit3dgspp.
                              region_semantics; settings: region_fruit)
+  train-instance-field legacy  multi-view instance embedding as its own artifact -> <out>/instance_embeddings/
+                             emb_<id> (2D InfoNCE + verified pair term; contact_refine.embedding_anchor_pairs /
+                             embedding_boundary_2d add the contact options); use it with object-extract --backend
+                             contrastive_mv --set contrastive_mv.embedding_source=emb_<id> (needs --semantic-id,
+                             --region-id; fruit3dgspp.instance_field)
   debug-field       legacy  visual debugger: fixed-basis PCA renders / PLYs of the lifted DINOv3 field per scale and
                              variant, four-class renders / PLYs (fixed palette, UNKNOWN = status), MCM association
                              panels, instance / growth PLYs, native 3DGS subsets, manifest + index.html
@@ -105,7 +110,8 @@ sys.path.insert(0, ROOT)
 COMMANDS = ["inspect", "extract", "encode-text", "lift", "observe", "build-graph", "mine-pairs", "train-field",
             "partition", "optimize-features", "compress", "query", "instances",
             "visualize", "evaluate", "run", "encode-classes", "semantic-debug", "encode-image-prompt",
-            "semantic-fit", "object-extract", "evaluate-3d", "propose-regions", "debug-field", "region-fruit"]
+            "semantic-fit", "object-extract", "evaluate-3d", "propose-regions", "debug-field", "region-fruit",
+            "train-instance-field"]
 NEEDS = {"inspect": ("dataset", "geometry"), "extract": ("dataset",), "encode-text": ("prompt",),
          "lift": ("dataset", "geometry"), "observe": ("dataset", "geometry"), "build-graph": ("dataset", "geometry"),
          "mine-pairs": (), "train-field": (), "partition": (), "optimize-features": ("dataset", "geometry"),
@@ -119,7 +125,8 @@ NEEDS = {"inspect": ("dataset", "geometry"), "extract": ("dataset",), "encode-te
          "semantic-fit": ("dataset", "geometry", "mode"), "object-extract": ("dataset", "geometry", "semantic_id"),
          "evaluate-3d": ("object_id",), "propose-regions": ("dataset", "semantic_id"),
          "debug-field": ("dataset", "geometry"),
-         "region-fruit": ("dataset", "geometry", "semantic_id", "region_id")}
+         "region-fruit": ("dataset", "geometry", "semantic_id", "region_id"),
+         "train-instance-field": ("dataset", "geometry", "semantic_id", "region_id")}
 # semantic-debug --field-id: which lifted field of the text-aligned space is debugged
 LIFTED_VARIANTS = ("direct", "optimized", "distilled")
 
@@ -229,8 +236,8 @@ def resolve_ids(args):
     """
     from fruit3dgspp import run_ids
     cmd, extra = args.command, []
-    if args.region_id and cmd not in ("object-extract", "region-fruit"):
-        raise SystemExit("--region-id is an object-extract / region-fruit option")
+    if args.region_id and cmd not in ("object-extract", "region-fruit", "train-instance-field"):
+        raise SystemExit("--region-id is an object-extract / region-fruit / train-instance-field option")
     if args.backend and cmd not in ("object-extract", "evaluate-3d"):
         raise SystemExit("--backend is an object-extract / evaluate-3d option")
     if run_ids.LATEST in (args.semantic_id if cmd == "semantic-fit" else None,
@@ -238,7 +245,7 @@ def resolve_ids(args):
         raise SystemExit("{}: `latest` names an existing artifact, not an id to assign".format(cmd))
     try:
         if args.semantic_id and cmd in ("propose-regions", "object-extract", "evaluate-3d", "debug-field",
-                                        "region-fruit"):
+                                        "region-fruit", "train-instance-field"):
             args.semantic_id = run_ids.resolve(args.out, "semantics", args.semantic_id, flag="--semantic-id")
         if args.region_id:
             args.region_id = run_ids.resolve(args.out, "regions", args.region_id, semantic_id=args.semantic_id,
@@ -334,6 +341,10 @@ def main(argv=None):
         from fruit3dgspp.region_semantics import stage_region_fruit
         res = stage_region_fruit(args.dataset, args.geometry, args.out, cfg, args.semantic_id, args.region_id,
                                  resume=args.resume)
+    elif args.command == "train-instance-field":
+        from fruit3dgspp.instance_field import stage_train_instance_field
+        res = stage_train_instance_field(args.dataset, args.geometry, args.out, cfg, args.semantic_id,
+                                         resume=args.resume)
     elif args.command == "evaluate-3d":
         from fruit3dgspp.object_extraction import stage_evaluate_3d
         res = stage_evaluate_3d(args.out, cfg, args.object_id, args.reference_3d)

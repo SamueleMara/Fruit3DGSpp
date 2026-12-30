@@ -29,14 +29,14 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MV_CONFIG = os.path.join(ROOT, "configs", "fruit3dgspp", "contrastive_mv.yaml")   # step instances_mv
 STEPS = ("geometry", "extract", "encode", "lift", "semantic", "proposals", "regionfruit", "mcm", "grow", "instances",
-         "instances_mv")
+         "instance_field", "instances_mv")
 # steps run when --steps is not given: fruit instances from the contrastive backend (MCM / growing / region-fruit
 # stay selectable; on tree01 and multifruit2 dev views the contrastive instances agree better with the reference)
 DEFAULT_STEPS = ("geometry", "extract", "encode", "lift", "semantic", "proposals", "instances")
 # conda environment of each step (the encoders need the modern env, SAM its own, the rasterizer the legacy one)
 STEP_ENV = {"geometry": "gs", "extract": "dino", "encode": "dino", "lift": "gs", "semantic": "gs",
             "proposals": "sam", "regionfruit": "gs", "mcm": "gs", "grow": "gs", "instances": "gs",
-            "instances_mv": "gs"}
+            "instance_field": "gs", "instances_mv": "gs"}
 DEFAULT_PYTHON = {"gs": "~/miniconda3/envs/gaussian_splatting/bin/python",
                   "dino": "~/miniconda3/envs/loopmap/bin/python",
                   "sam": "~/miniconda3/envs/grounded-sam2/bin/python"}
@@ -98,9 +98,17 @@ def step_command(step, o, ids, result_json):
         return run + ["object-extract"] + cfg + base + ["--dataset", o.dataset, "--geometry", o.geometry,
                                                        "--backend", "contrastive", "--semantic-id", ids["semantic_id"],
                                                        "--region-id", ids["region_id"], "--resume"] + dbg + sets
+    if step == "instance_field":
+        # opt-in: the multi-view instance embedding as its own artifact (train-instance-field); the instances
+        # step's embedding, when there is one, shapes the anchors of the contact options
+        src = ["--set", "contrastive_mv.embedding_source=" + ids["object_id"]] if ids.get("object_id") else []
+        return run + ["train-instance-field", "--config", MV_CONFIG] + base + [
+            "--dataset", o.dataset, "--geometry", o.geometry, "--semantic-id", ids["semantic_id"], "--region-id",
+            ids["region_id"], "--resume"] + src + sets
     if step == "instances_mv":
-        # opt-in backend contrastive_mv on the embedding the instances step saved (spec: clustering-only arm E4)
-        mv = ["--set", "contrastive_mv.embedding_source=" + ids["object_id"]]
+        # opt-in backend contrastive_mv on the embedding of instance_field when it ran, else the one the
+        # instances step saved (spec: clustering-only arm E4)
+        mv = ["--set", "contrastive_mv.embedding_source=" + (ids.get("emb_id") or ids["object_id"])]
         return run + ["object-extract", "--config", MV_CONFIG] + base + [
             "--dataset", o.dataset, "--geometry", o.geometry, "--backend", "contrastive_mv", "--semantic-id",
             ids["semantic_id"], "--region-id", ids["region_id"], "--resume"] + dbg + mv + sets
@@ -142,7 +150,7 @@ def run_scene(o, log_path):
     o: options (see train_fruit3dgspp.py); the summary is also written next to the log as <log>.json.
     """
     steps = [s for s in STEPS if s in o.steps]
-    ids = {"semantic_id": o.semantic_id, "region_id": None, "object_id": None}
+    ids = {"semantic_id": o.semantic_id, "region_id": None, "object_id": None, "emb_id": None}
     if o.semantic_id:                              # an existing field: nothing before it is recomputed
         steps = [s for s in steps if s not in ("encode", "semantic")]
     py = {k: os.path.expanduser(v) for k, v in (("gs", o.python_gs), ("dino", o.python_dino), ("sam", o.python_sam))}
@@ -171,9 +179,12 @@ def run_scene(o, log_path):
                 continue
             need = {"proposals": ["semantic_id"], "regionfruit": ["semantic_id", "region_id"],
                     "mcm": ["semantic_id", "region_id"], "instances": ["semantic_id", "region_id"],
-                    "instances_mv": ["semantic_id", "region_id", "object_id"],
+                    "instance_field": ["semantic_id", "region_id"],
+                    "instances_mv": ["semantic_id", "region_id"],
                     "grow": ["semantic_id", "object_id"]}.get(step, [])
             missing = [k for k in need if not ids.get(k)]
+            if step == "instances_mv" and not (ids.get("emb_id") or ids.get("object_id")):
+                missing.append("emb_id or object_id (step instance_field or instances)")
             if missing:
                 rec.update(status="FAILED", reason="needs {} (run the earlier steps or pass --semantic-id)".format(
                     ", ".join(missing)))
@@ -191,7 +202,8 @@ def run_scene(o, log_path):
                 summary["steps"].append(rec)
                 ids.update({k: ids[k] or "<{} from {}>".format(k, step) for k in ids
                             if (k, step) in (("semantic_id", "semantic"), ("region_id", "proposals"),
-                                             ("object_id", "mcm"), ("object_id", "instances"))})
+                                             ("object_id", "mcm"), ("object_id", "instances"),
+                                             ("emb_id", "instance_field"))})
                 if step == "regionfruit":
                     ids["semantic_id"] = "<semantic_id from regionfruit>"
                 continue
@@ -205,7 +217,8 @@ def run_scene(o, log_path):
             status = (res or {}).get("status", "DONE" if (code == 0 and step == "geometry") else "FAILED")
             rec.update(status=status if code == 0 else "FAILED", exit_code=code, seconds=round(time.time() - t0, 1),
                        result={k: v for k, v in (res or {}).items() if k in (
-                           "semantic_id", "region_id", "object_id", "output_dir", "reused", "reason", "status",
+                           "semantic_id", "region_id", "object_id", "emb_id", "output_dir", "reused", "reason",
+                           "status",
                            "predicted_unique_objects")})
             summary["steps"].append(rec)
             if rec["status"] != "DONE":
@@ -214,7 +227,7 @@ def run_scene(o, log_path):
                     step, code, status, ", " + str(res.get("reason")) if res and res.get("reason") else "", o.out,
                     log_path))
                 break
-            for k in ("semantic_id", "region_id", "object_id"):
+            for k in ("semantic_id", "region_id", "object_id", "emb_id"):
                 if res and res.get(k) and (k != "semantic_id" or step in ("semantic", "regionfruit")):
                     ids[k] = res[k]
             say("{}: DONE in {:.0f}s{}{}".format(step, rec["seconds"], " (reused)" if res and res.get("reused") else "",
